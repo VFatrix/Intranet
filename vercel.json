@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "buildCommand": "npm run demo:db && next build",
+  "regions": ["cpt1"],
+  "build": {
+    "env": {
+      "DEMO_MODE": "1"
+    }
+  },
+  "env": {
+    "DEMO_MODE": "1",
+    "DEMO_PASSCODE": "avemel-preview",
+    "DATABASE_PATH": "/tmp/avemel-demo/avemel.db",
+    "UPLOAD_DIR": "/tmp/avemel-demo/uploads"
+  }
+}

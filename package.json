@@ -1,0 +1,43 @@
+{
+  "name": "avemel-intranet",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": "22.x"
+  },
+  "description": "Avemel internal staff intranet — attendance, leave, documents and announcements",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "postbuild": "node -e \"const fs=require('fs');fs.cpSync('.next/static','.next/standalone/.next/static',{recursive:true});fs.cpSync('public','.next/standalone/public',{recursive:true})\"",
+    "start": "node scripts/start.mjs",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.mts",
+    "db:bootstrap": "tsx scripts/bootstrap.ts",
+    "db:seed": "tsx scripts/seed.ts",
+    "db:reset": "rm -f data/avemel.db data/avemel.db-wal data/avemel.db-shm && tsx scripts/seed.ts",
+    "db:fresh": "rm -f data/avemel.db data/avemel.db-wal data/avemel.db-shm && tsx scripts/bootstrap.ts",
+    "staff:import": "tsx scripts/import-staff.ts",
+    "leave:accrue": "tsx scripts/run-accrual.ts",
+    "demo:db": "tsx scripts/build-demo-db.mts",
+    "balances:import": "tsx scripts/import-balances.ts"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.10.0",
+    "next": "^15.5.4",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "server-only": "^0.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.1.13",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.15.3",
+    "@types/react": "^19.1.9",
+    "@types/react-dom": "^19.1.7",
+    "tailwindcss": "^4.1.13",
+    "tsx": "^4.20.3",
+    "typescript": "^5.9.2"
+  }
+}

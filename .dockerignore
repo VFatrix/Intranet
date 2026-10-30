@@ -1,0 +1,15 @@
+node_modules
+.next
+.git
+.env
+.env*.local
+
+# Never bake real HR data into an image.
+data
+*.db
+*.csv
+!data/staff-import.example.csv
+
+npm-debug.log*
+*.log
+.DS_Store

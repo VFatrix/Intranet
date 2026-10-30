@@ -1,0 +1,4 @@
+division_code,division_name,employee_number,first_name,last_name,email,role,job_title,department,pay_basis,work_days_per_week,ordinary_hours_per_day,ordinary_hours_per_week,basic_salary,start_date,end_date,date_of_birth,phone,id_number,manager_employee_number,employment_type,status
+AVE,Avemel Logistics,AVE001,Thandi,Mahlangu,thandi.mahlangu@avemel.com,ADMIN,Managing Director,Executive,MONTHLY,5,9,45,65000.00,2016-02-01,,1979-04-12,+27 82 000 0001,,,PERMANENT,ACTIVE
+AVE,Avemel Logistics,AVE002,Johan,Pretorius,,STAFF,Driver,Logistics,WEEKLY,6,8,45,,2023-11-13,,1985-10-05,+27 82 000 0002,,AVE001,PERMANENT,ACTIVE
+EAN,EAN Group,EAN001,Sipho,Zulu,,STAFF,Warehouse Assistant,Operations,WEEKLY,6,,,,2024-03-04,,1996-07-22,,,AVE001,PERMANENT,ACTIVE

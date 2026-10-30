@@ -1,0 +1,58 @@
+# Avemel intranet — the deployment, in one of three modes.
+#
+#   Rented server with a public domain (HTTPS from Let's Encrypt):
+#     docker compose --profile public up -d --build
+#
+#   Office machine, staff reach it from anywhere, HTTPS via a Cloudflare tunnel:
+#     docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
+#
+#   Office machine, office network only, plain HTTP:
+#     docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d --build
+#
+# Set the variables in a .env file beside this one before starting.
+# See DEPLOYMENT.md (rented server) and DEPLOYMENT-OFFICE.md (office machine).
+
+services:
+  app:
+    build: .
+    image: avemel-intranet:latest
+    restart: unless-stopped
+    environment:
+      # Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env before starting}
+      DATABASE_PATH: /app/data/avemel.db
+      UPLOAD_DIR: /app/data/uploads
+      TZ: ${TZ:-Africa/Johannesburg}
+    volumes:
+      # The database and every uploaded contract, payslip and ID copy. This
+      # volume IS the HR record — it is what the backup script protects.
+      - avemel-data:/app/data
+    # Not published to the host here: in public and tunnel modes the only way
+    # in is through Caddy or the tunnel, so the app cannot be reached over
+    # plain HTTP by accident. LAN mode publishes it deliberately.
+    expose:
+      - "3000"
+
+  # A rented server with its own domain: Caddy in front, obtaining and
+  # renewing a certificate on its own. Only started with --profile public.
+  caddy:
+    profiles: ["public"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # Required in this mode; Caddy refuses to start without a site address.
+      AVEMEL_DOMAIN: ${AVEMEL_DOMAIN:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  avemel-data:
+  caddy-data:
+  caddy-config:

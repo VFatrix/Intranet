@@ -1,0 +1,24 @@
+# Office machine, reachable from anywhere over HTTPS, through a Cloudflare
+# Tunnel. Recommended for an office deployment.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
+#
+# The tunnel dials out from the office to Cloudflare, so nothing has to be
+# opened on the office firewall, no static IP is needed, and Cloudflare
+# terminates HTTPS with a certificate it manages. Staff use a real address —
+# https://intranet-avemel.com — from the office, a depot or home alike.
+# (Its own domain, deliberately not a subdomain of avemel.com, which carries
+# the company's email and is not touched by any of this.)
+#
+# Needs: a domain on Cloudflare (free plan is fine) and a tunnel token, set as
+# TUNNEL_TOKEN in .env. See DEPLOYMENT-OFFICE.md.
+
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - app
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env — from the Cloudflare tunnel you created}

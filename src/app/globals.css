@@ -1,0 +1,101 @@
+@import "tailwindcss";
+
+@theme {
+  /* The Avemel Group wordmark is black, so the interface is built on graphite
+     rather than a colour of its own. That leaves each division's colour — red
+     for Avemel, gold for EAN — free to mean "which company", and leaves red
+     fills free to mean "this is destructive". */
+  --color-brand-50:  #f6f6f7;
+  --color-brand-100: #ececed;
+  --color-brand-200: #d8d9db;
+  --color-brand-300: #b6b8bb;
+  --color-brand-400: #8b8e93;
+  --color-brand-500: #6b6e74;
+  --color-brand-600: #4a4d52;
+  --color-brand-700: #33363a;
+  --color-brand-800: #232629;
+  --color-brand-900: #16181a;
+  --color-brand-950: #0b0c0d;
+
+  /* Avemel Logistics — the red from the diamond mark. */
+  --color-avemel-50:  #fef2f2;
+  --color-avemel-100: #fee2e1;
+  --color-avemel-500: #ea2127;
+  --color-avemel-600: #d21b21;
+  --color-avemel-700: #b0161b;
+
+  /* EAN Group — the gold from the swoosh. */
+  --color-ean-50:  #fdf8ed;
+  --color-ean-100: #faedcf;
+  --color-ean-500: #d59d29;
+  --color-ean-600: #b98520;
+  --color-ean-700: #96691a;
+
+  --color-ink-50:  #f8fafc;
+  --color-ink-100: #f1f5f9;
+  --color-ink-200: #e2e8f0;
+  --color-ink-300: #cbd5e1;
+  --color-ink-400: #94a3b8;
+  --color-ink-500: #64748b;
+  --color-ink-600: #475569;
+  --color-ink-700: #334155;
+  --color-ink-800: #1e293b;
+  --color-ink-900: #0f172a;
+
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  background: var(--color-ink-100);
+  color: var(--color-ink-900);
+  font-family: var(--font-sans);
+  /* Room for the mobile tab bar so content is never trapped underneath it. */
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Inputs are 16px on mobile so iOS does not zoom the page on focus. */
+@media (max-width: 640px) {
+  input, select, textarea {
+    font-size: 16px !important;
+  }
+}
+
+@utility field {
+  @apply w-full rounded-lg border border-ink-300 bg-white px-3 py-2.5 text-[15px] text-ink-900
+         outline-none transition placeholder:text-ink-400
+         focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20
+         disabled:cursor-not-allowed disabled:bg-ink-100 disabled:text-ink-500;
+}
+
+@utility label {
+  @apply mb-1.5 block text-sm font-medium text-ink-700;
+}
+
+@utility card {
+  @apply rounded-xl border border-ink-200 bg-white shadow-sm;
+}
+
+@utility btn {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold
+         transition active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-50;
+}
+
+@utility btn-primary {
+  @apply btn bg-brand-700 text-white hover:bg-brand-800;
+}
+
+@utility btn-secondary {
+  @apply btn border border-ink-300 bg-white text-ink-700 hover:bg-ink-50;
+}
+
+@utility btn-danger {
+  @apply btn bg-red-600 text-white hover:bg-red-700;
+}
+
+@utility chip {
+  @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold;
+}

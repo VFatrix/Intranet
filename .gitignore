@@ -1,0 +1,36 @@
+node_modules/
+.next/
+out/
+build/
+*.tsbuildinfo
+next-env.d.ts
+
+# Local database, real staff data and uploaded documents.
+# Never commit real HR data: names, salaries, identity numbers or payslips.
+data/staff-import.csv
+data/temporary-passwords.csv
+data/*.csv
+!data/staff-import.example.csv
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/uploads/
+data/backups/
+data/replaced-*/
+
+# Deployment secrets. Only the template is tracked.
+.env
+!.env.deploy.example
+
+.env
+.env.local
+.env*.local
+
+.DS_Store
+*.log
+demo/
+
+
+# Employee roster - do not upload to GitHub
+demo-roster.csv
