@@ -4,12 +4,17 @@ import { redirect } from "next/navigation";
 import { db } from "./db";
 import { verifyPassword } from "./passwords";
 import { PATH_HEADER, signInPath } from "./next-path";
+import { passwordChangeRedirect } from "./password-policy";
 import type { Role, User } from "./types";
 
 export { hashPassword, temporaryPassword, verifyPassword } from "./passwords";
 
 const COOKIE = "avemel_session";
 const SESSION_DAYS = 7;
+
+function hashSessionToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
 
 /**
  * A `secure` cookie is only ever sent back over HTTPS, so serving the app on a
@@ -33,12 +38,32 @@ function useSecureCookie(): boolean {
 export async function createSession(userId: number): Promise<void> {
   const id = crypto.randomBytes(32).toString("hex");
   const expires = new Date(Date.now() + SESSION_DAYS * 86_400_000);
-
-  db()
-    .prepare(`INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)`)
-    .run(id, userId, expires.toISOString());
+  const now = new Date().toISOString();
 
   const jar = await cookies();
+  const previousToken = jar.get(COOKIE)?.value;
+  const conn = db();
+
+  conn.transaction(() => {
+    // Remove expired sessions.
+    conn.prepare(
+      `DELETE FROM sessions WHERE expires_at <= ?`
+    ).run(now);
+
+    // Invalidate the previous session in this browser.
+    if (previousToken) {
+      conn.prepare(
+        `DELETE FROM sessions WHERE id = ?`
+      ).run(hashSessionToken(previousToken));
+    }
+
+    // Store the new hashed session token.
+    conn.prepare(
+      `INSERT INTO sessions (id, user_id, expires_at)
+       VALUES (?, ?, ?)`
+    ).run(hashSessionToken(id), userId, expires.toISOString());
+  })();
+
   jar.set(COOKIE, id, {
     httpOnly: true,
     sameSite: "lax",
@@ -51,29 +76,55 @@ export async function createSession(userId: number): Promise<void> {
 export async function destroySession(): Promise<void> {
   const jar = await cookies();
   const id = jar.get(COOKIE)?.value;
-  if (id) db().prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+
+  if (id) {
+    db()
+      .prepare(`DELETE FROM sessions WHERE id = ?`)
+      .run(hashSessionToken(id));
+  }
+
   jar.delete(COOKIE);
 }
 
 /** The signed-in user, or null. Also clears sessions that have lapsed. */
-export async function currentUser(): Promise<User | null> {
+async function sessionUser(): Promise<User | null> {
   const jar = await cookies();
   const id = jar.get(COOKIE)?.value;
+
   if (!id) return null;
+
+  const tokenHash = hashSessionToken(id);
 
   const row = db()
     .prepare(
       `SELECT u.* FROM sessions s
        JOIN users u ON u.id = s.user_id
-       WHERE s.id = ? AND s.expires_at > ? AND u.status != 'TERMINATED'`,
+       WHERE s.id = ? 
+       AND s.expires_at > ? 
+       AND u.status != 'TERMINATED'`,
     )
-    .get(id, new Date().toISOString()) as User | undefined;
+    .get(tokenHash, new Date().toISOString()) as
+    | (User & { password_hash: string })
+    | undefined;
 
   if (!row) {
-    db().prepare(`DELETE FROM sessions WHERE id = ?`).run(id);
+    db()
+      .prepare(`DELETE FROM sessions WHERE id = ?`)
+      .run(tokenHash);
+
     return null;
   }
-  return row;
+
+  const { password_hash: _ignored, ...user } = row;
+  void _ignored;
+
+  return user as User;
+}
+
+/** A forced password change keeps protected APIs signed out until completion. */
+export async function currentUser(): Promise<User | null> {
+  const user = await sessionUser();
+  return user?.must_change_password ? null : user;
 }
 
 /** The path being served, as the middleware saw it. */
@@ -82,10 +133,12 @@ export async function requestedPath(): Promise<string | null> {
 }
 
 export async function requireUser(): Promise<User> {
-  const user = await currentUser();
+  const user = await sessionUser();
   // Send them to sign in, but remember what they clicked: landing on the
   // dashboard instead of the page they asked for reads as a broken link.
   if (!user) redirect(signInPath(await requestedPath()));
+  const passwordRedirect = passwordChangeRedirect(user, await requestedPath());
+  if (passwordRedirect) redirect(passwordRedirect);
   return user;
 }
 
@@ -115,17 +168,44 @@ export function fullName(u: { first_name: string; last_name: string }): string {
  * often have no company mailbox, so the employee number on their payslip is
  * the identifier they actually know.
  */
+
 export function authenticate(identifier: string, password: string): User | null {
-  const row = db()
+  const normalized = identifier.trim();
+
+  if (!normalized || !password) return null;
+
+  const matches = db()
     .prepare(
       `SELECT * FROM users
-       WHERE (lower(email) = lower(?) OR upper(employee_number) = upper(?))
-         AND status != 'TERMINATED'`,
+       WHERE (
+         lower(email) = lower(?)
+         OR upper(employee_number) = upper(?)
+         OR (
+           length(?) = 13
+           AND ? NOT GLOB '*[^0-9]*'
+           AND REPLACE(id_number, ' ', '') = ?
+         )
+       )
+       AND status != 'TERMINATED'
+       LIMIT 2`,
     )
-    .get(identifier.trim(), identifier.trim()) as (User & { password_hash: string }) | undefined;
-  if (!row) return null;
+    .all(
+      normalized,
+      normalized,
+      normalized,
+      normalized,
+      normalized,
+    ) as (User & { password_hash: string })[];
+
+  // Reject missing or ambiguous identities.
+  if (matches.length !== 1) return null;
+
+  const row = matches[0];
+
   if (!verifyPassword(password, row.password_hash)) return null;
+
   const { password_hash: _ignored, ...user } = row;
   void _ignored;
+
   return user as User;
 }

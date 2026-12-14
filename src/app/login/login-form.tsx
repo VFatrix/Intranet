@@ -55,19 +55,23 @@ export function LoginForm({
         {state?.error ? <Alert tone="error">{state.error}</Alert> : null}
 
         <div>
-          <label htmlFor="email" className="label">
-            Email address or employee number
-          </label>
+         <label htmlFor="email" className="label">
+          Email, employee number or SA ID number
+        </label>
           <input
             id="email"
             name="email"
             type="text"
-            inputMode="email"
+           inputMode="text"
             autoComplete="username"
             autoCapitalize="none"
             required
             className="field"
-            placeholder={demo ? "AVE001" : "name@avemel.com or AVE053"}
+          placeholder={
+          demo
+            ? "AVE001"
+            : "Email, employee number or 13-digit ID"
+        }
           />
         </div>
 
@@ -152,44 +156,57 @@ export function LoginForm({
         </div>
 
         <div>
-          <label htmlFor="password" className="label">
-            Your ID number
-          </label>
-          <input
-            id="password"
-            name="password"
-            type="password"
-            inputMode="numeric"
-            autoComplete="current-password"
-            autoFocus
-            required
-            className="field"
-            placeholder="13 digits, as on your ID"
-          />
-          <p className="mt-1 text-xs text-ink-500">
-            If you have changed your password, use that instead.
-          </p>
-        </div>
+  <label htmlFor="password" className="label">
+    Password
+  </label>
+
+  <input
+    id="password"
+    name="password"
+    type="password"
+    autoComplete="current-password"
+    autoFocus
+    required
+    className="field"
+    placeholder="Enter your password"
+  />
+
+  <p className="mt-1 text-xs text-ink-500">
+    Enter the temporary password provided by HR,
+    or your current password if you have changed it.
+  </p>
+</div>
 
         <SubmitButton label="Sign in" />
       </form>
     );
   }
 
-  return (
-    <div className="space-y-4">
-      {state?.error ? <Alert tone="error">{state.error}</Alert> : null}
+ return (
+  <div className="space-y-4">
+    {state?.error ? <Alert tone="error">{state.error}</Alert> : null}
 
-      <NameTypeahead
-        roster={roster}
-        onChoose={(entry) => setChosen(entry)}
-      />
+    <NameTypeahead
+      roster={roster}
+      onChoose={(entry) => setChosen(entry)}
+    />
 
-      <p className="text-center text-xs leading-relaxed text-ink-500">
-        Cannot find your name? You may have the wrong company, or HR has not added you yet.
-      </p>
+    <p className="text-center text-xs leading-relaxed text-ink-500">
+      Cannot find your name? You may have the wrong company,
+      or HR has not added you yet.
+    </p>
+
+    <div className="border-t border-ink-200 pt-4">
+      <button
+        type="button"
+        onClick={() => setManual(true)}
+        className="w-full text-center text-sm font-medium text-ink-700 hover:underline"
+      >
+        Sign in with email, employee number or ID
+      </button>
     </div>
-  );
+  </div>
+);
 }
 
 /**

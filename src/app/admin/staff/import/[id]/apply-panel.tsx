@@ -52,13 +52,12 @@ export function ApplyPanel({
                       </Td>
                       <Td className="font-mono text-xs">{c.signInWith}</Td>
                       <Td>
-                        {c.passwordIsIdNumber ? (
-                          <span className="text-sm text-ink-600">Their ID number</span>
-                        ) : (
+                        <div>
                           <code className="rounded bg-ink-100 px-1.5 py-0.5 font-mono text-sm font-bold">
                             {c.password}
                           </code>
-                        )}
+                          <p className="mt-1 text-xs text-ink-500">Must be changed on first sign-in.</p>
+                        </div>
                       </Td>
                     </tr>
                   ))}

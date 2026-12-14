@@ -43,6 +43,7 @@ export interface User {
   first_name: string;
   last_name: string;
   email: string;
+  must_change_password: number;
   role: Role;
   division_id: number | null;
   pay_basis: "MONTHLY" | "WEEKLY" | "HOURLY";

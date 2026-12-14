@@ -348,8 +348,7 @@ export interface CreatedAccount {
   name: string;
   signInWith: string;
   password: string;
-  /** True when the password is their identity number, per company policy. */
-  passwordIsIdNumber: boolean;
+  mustChangePassword: boolean;
 }
 
 export interface ImportResult {
@@ -394,8 +393,8 @@ export function applyImport(rawRows: Record<string, string>[], actorId: number |
         work_days_per_week, rest_days, works_roster, annual_leave_days,
         ordinary_hours_per_day, ordinary_hours_per_week,
         job_title, department, phone, date_of_birth, id_number, basic_salary,
-        start_date, end_date, employment_type, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        start_date, end_date, employment_type, status, must_change_password)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
 
   /**
@@ -473,20 +472,20 @@ export function applyImport(rawRows: Record<string, string>[], actorId: number |
       const division = divisionId(row.divisionCode, row.divisionName);
 
       if (outcome.action === "CREATE") {
-        const { password, fromId } = initialPassword(row.idNumber);
+        const { password } = initialPassword(row.idNumber);
         insert.run(
           row.employeeNumber, row.firstName, row.lastName, row.email, hashPassword(password),
           row.role, division, row.payBasis, row.workDaysPerWeek, row.restDays,
           row.worksRoster ? 1 : 0, row.annualLeaveDays, row.ordinaryHoursPerDay,
           row.ordinaryHoursPerWeek, row.jobTitle, row.department, row.phone, row.dateOfBirth,
-          row.idNumber, row.basicSalary, row.startDate, row.endDate, row.employmentType, row.status,
+          row.idNumber, row.basicSalary, row.startDate, row.endDate, row.employmentType, row.status, 1,
         );
         result.created.push({
           employeeNumber: row.employeeNumber,
           name: `${row.firstName} ${row.lastName}`.trim(),
           signInWith: row.email.endsWith("@avemel.local") ? row.employeeNumber : row.email,
           password,
-          passwordIsIdNumber: fromId,
+          mustChangePassword: true,
         });
       } else {
         updateSupplied(row, division);

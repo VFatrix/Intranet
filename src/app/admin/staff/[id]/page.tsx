@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { requireManager } from "@/lib/auth";
+import {canViewConfidentialEmployeeData, canManageEmployees,} from "@/lib/permissions";
 import { departments, divisions, staff, userById } from "@/lib/users";
 import { balancesFor, leaveRequests, ledgerFor } from "@/lib/leave";
 import { attendanceStats } from "@/lib/attendance";
@@ -21,35 +22,70 @@ export default async function StaffRecordPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ created?: string; tab?: string }>;
+  searchParams: Promise<{ tab?: string }>;
 }) {
   const viewer = await requireManager();
   const { id } = await params;
-  const { created, tab = "overview" } = await searchParams;
+  const { tab = "overview" } = await searchParams;
 
   const person = userById(Number(id));
   if (!person) notFound();
 
-  const balances = balancesFor(person.id);
-  const requests = leaveRequests({ userId: person.id });
-  const stats = attendanceStats(person.id, 90);
-  const personLoans = loans({ userId: person.id });
-  const docs = documentsFor(person.id);
-  const warnings = activeWarnings(person.id);
-  const ledger = ledgerFor(person.id).slice(0, 25);
-  const details = detailsFor(person.id);
-  const takeOn = takeOnStatus(person.id);
-  const takeOnProgress = completeness(details);
-  const canEdit = viewer.role === "ADMIN";
+ const canEdit = canManageEmployees(viewer.role);
+
+const canViewConfidential =
+  canViewConfidentialEmployeeData(viewer.role);
+
+const balances = balancesFor(person.id);
+const requests = leaveRequests({ userId: person.id });
+const stats = attendanceStats(person.id, 90);
+
+const personLoans = canViewConfidential
+  ? loans({ userId: person.id })
+  : [];
+
+const docs = canViewConfidential
+  ? documentsFor(person.id)
+  : [];
+
+const warnings = canViewConfidential
+  ? activeWarnings(person.id)
+  : [];
+
+const ledger = ledgerFor(person.id).slice(0, 25);
+
+const details = canViewConfidential
+  ? detailsFor(person.id)
+  : undefined;
+
+const takeOn = canViewConfidential
+  ? takeOnStatus(person.id)
+  : "NOT_STARTED";
+
+const takeOnProgress = completeness(details);
 
   const name = `${person.first_name} ${person.last_name}`;
   const tabs = [
-    { key: "overview", label: "Overview" },
-    { key: "leave", label: "Leave" },
-    { key: "documents", label: "Documents" },
-    { key: "take-on", label: takeOn === "SUBMITTED" ? "Take-on form ●" : "Take-on form" },
-    ...(canEdit ? [{ key: "edit", label: "Edit record" }] : []),
-  ];
+  { key: "overview", label: "Overview" },
+  { key: "leave", label: "Leave" },
+
+  ...(canViewConfidential
+    ? [
+        { key: "documents", label: "Documents" },
+        {
+          key: "take-on",
+          label:
+            takeOn === "SUBMITTED"
+              ? "Take-on form ●"
+              : "Take-on form",
+        },
+      ]
+    : []),
+
+  ...(canEdit
+    ? [{ key: "edit", label: "Edit record" }]
+    : []),
+];
 
   return (
     <div className="space-y-5">
@@ -68,26 +104,6 @@ export default async function StaffRecordPage({
         }
       />
 
-      {created ? (
-        <Alert tone="success">
-          <p className="font-semibold">{name}&rsquo;s account has been created.</p>
-          {created === "id" ? (
-            <p className="mt-1">
-              Their password is their identity number, per company policy. They find their name on the sign-in
-              page and enter it.
-            </p>
-          ) : (
-            <p className="mt-1">
-              No identity number was given, so a temporary password stands in:{" "}
-              <code className="rounded bg-white/70 px-1.5 py-0.5 font-mono font-bold">{created}</code>. Hand it over
-              in person. Once their identity number is on record, set their password to it from this page.
-              {person.email.endsWith("@avemel.local")
-                ? ` They have no mailbox, so they sign in with ${person.employee_number}.`
-                : ""}
-            </p>
-          )}
-        </Alert>
-      ) : null}
 
       {warnings.length > 0 ? (
         <Alert tone="warn">
@@ -123,10 +139,22 @@ export default async function StaffRecordPage({
               <Row label="Reports to" value={person.manager_name ?? "—"} />
               <Row label="Started" value={formatDate(person.start_date)} />
               <Row label="Years of service" value={serviceLabel(person.start_date)} />
-              <Row label="Date of birth" value={formatDate(person.date_of_birth)} />
-              <Row label="Emergency contact" value={person.emergency_contact_name || "—"} />
-              <Row label="Emergency number" value={person.emergency_contact_phone || "—"} />
-              <Row label="Probation ends" value={formatDate(person.probation_end_date)} />
+           {canViewConfidential ? (
+  <>
+    <Row
+      label="Date of birth"
+      value={formatDate(person.date_of_birth)}
+    />
+    <Row
+      label="Emergency contact"
+      value={person.emergency_contact_name || "—"}
+    />
+    <Row
+      label="Emergency number"
+      value={person.emergency_contact_phone || "—"}
+    />
+  </>
+) : null} <Row label="Probation ends" value={formatDate(person.probation_end_date)} />
             </dl>
           </div>
         </div>
@@ -193,6 +221,7 @@ export default async function StaffRecordPage({
                   ))}
               </ul>
             </Card>
+            {canViewConfidential ? (
 
             <Card title="Loans and advances" padded={false}>
               {personLoans.length === 0 ? (
@@ -223,6 +252,7 @@ export default async function StaffRecordPage({
                 </ul>
               )}
             </Card>
+            ) : null}
           </div>
 
           {canEdit ? (
@@ -231,7 +261,7 @@ export default async function StaffRecordPage({
                 userId={person.id}
                 types={balances.map((b) => ({ id: b.leaveType.id, name: b.leaveType.name, balance: b.balance }))}
               />
-              <PasswordReset userId={person.id} name={name} hasIdNumber={Boolean(person.id_number)} />
+              <PasswordReset userId={person.id} />
             </div>
           ) : null}
         </div>
@@ -268,9 +298,14 @@ export default async function StaffRecordPage({
                           <Badge value={r.status} />
                         </Td>
                         <Td className="text-right">
-                          <Link href={`/admin/leave/${r.id}`} className="text-xs font-semibold text-brand-700 hover:underline">
-                            Open
-                          </Link>
+                         {canViewConfidential ? (
+  <Link
+    href={`/admin/staff/${person.id}/documents`}
+    className="btn-secondary"
+  >
+    File a document
+  </Link>
+) : null}
                         </Td>
                       </tr>
                     ))}
@@ -314,7 +349,7 @@ export default async function StaffRecordPage({
         </div>
       ) : null}
 
-      {tab === "documents" ? (
+      {tab === "documents" && canViewConfidential ? (
         <Card
           title={`Documents on file (${docs.length})`}
           action={
@@ -374,14 +409,15 @@ export default async function StaffRecordPage({
         </Card>
       ) : null}
 
-      {tab === "take-on" ? (
+      {tab === "take-on" && canViewConfidential ? (
         <div className="space-y-5">
-          <TakeOnReview
-            userId={person.id}
+         <TakeOnReview
+        userId={person.id}
             name={person.first_name}
-            status={takeOn}
+             status={takeOn}
             canDecide={takeOn === "SUBMITTED"}
-          />
+           canResetPassword={canEdit}
+                         />
 
           {takeOn === "NOT_STARTED" ? (
             <Card>

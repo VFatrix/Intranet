@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { PATH_HEADER } from "@/lib/next-path";
+import { demoGateToken } from "@/lib/demo-gate";
 
 /**
  * The passcode gate on the demonstration copy.
@@ -16,7 +17,7 @@ import { PATH_HEADER } from "@/lib/next-path";
  */
 
 const DEMO_MODE = process.env.DEMO_MODE === "1";
-const PASSCODE = process.env.DEMO_PASSCODE ?? "";
+const PASSCODE = process.env.DEMO_PASSCODE;
 
 export const GATE_COOKIE = "avemel_demo_gate";
 
@@ -31,13 +32,11 @@ function isOpen(pathname: string): boolean {
   );
 }
 
-export function middleware(request: NextRequest) {
+export async function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
 
-  // No passcode set means no gate: a demonstration nobody configured stays
-  // reachable rather than becoming a locked door with no key.
-  const gated = DEMO_MODE && PASSCODE && !isOpen(pathname);
-  if (gated && request.cookies.get(GATE_COOKIE)?.value !== PASSCODE) {
+  const gated = DEMO_MODE && !isOpen(pathname);
+  if (gated && (!PASSCODE || request.cookies.get(GATE_COOKIE)?.value !== await demoGateToken(PASSCODE))) {
     const gate = request.nextUrl.clone();
     gate.pathname = "/demo-gate";
     gate.search = "";

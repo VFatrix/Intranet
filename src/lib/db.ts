@@ -35,6 +35,9 @@ function readSchema(): string {
  * Single shared connection. Next.js reloads modules in development, so the
  * handle is cached on globalThis to avoid opening a new file handle per reload.
  */
+
+//to enfore relationships with db records
+
 export function db(): Database.Database {
   const cache = globalThis as { __avemelDb?: Database.Database };
   if (cache.__avemelDb) return cache.__avemelDb;
@@ -100,6 +103,7 @@ function seedDemoCompanyOnce(conn: Database.Database): void {
  * the change working without a separate migration tool.
  */
 const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
+  ["users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"],
   ["users", "work_days_per_week", "INTEGER NOT NULL DEFAULT 5"],
   ["users", "ordinary_hours_per_day", "REAL NOT NULL DEFAULT 9"],
   ["users", "ordinary_hours_per_week", "REAL NOT NULL DEFAULT 45"],

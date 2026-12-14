@@ -11,6 +11,19 @@ export const metadata = { title: "My profile · Avemel" };
 
 export default async function ProfilePage() {
   const user = await requireUser();
+  if (user.must_change_password) {
+    return (
+      <div className="mx-auto max-w-2xl space-y-5">
+        <PageHeader title="Choose a new password" />
+        <p className="text-sm text-ink-600">For your security, choose a personal password before continuing.</p>
+        <Card title="Change my password"><ChangePasswordForm /></Card>
+        <form action="/api/sign-out" method="post">
+          <button type="submit" className="btn-secondary">Sign out</button>
+        </form>
+      </div>
+    );
+  }
+
   const me = userById(user.id);
   if (!me) return null;
 

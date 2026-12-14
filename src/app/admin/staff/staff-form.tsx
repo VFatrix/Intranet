@@ -64,6 +64,24 @@ export function StaffForm({
     { errors: [] } as StaffFormState,
   );
 
+  if (mode === "create" && state.temporaryPassword && state.createdUserId) {
+    return (
+      <div className="space-y-4">
+        <Alert tone="success">
+          <p className="font-semibold">Employee account created.</p>
+          <p className="mt-2">Temporary password. Give it to the employee in person.</p>
+          <code className="mt-2 inline-block rounded bg-white/70 px-2 py-1 font-mono font-bold">
+            {state.temporaryPassword}
+          </code>
+          <p className="mt-2">They must choose a new password at first sign-in.</p>
+        </Alert>
+        <Link href={`/admin/staff/${state.createdUserId}`} className="btn-secondary inline-flex">
+          View employee record
+        </Link>
+      </div>
+    );
+  }
+
   // Working days and hours move together: the BCEA allows 9 ordinary hours a
   // day on a five-day week and 8 on a six-day, capped at 45 a week either way.
   // Changing the week suggests the matching hours, which can then be edited.

@@ -7,22 +7,39 @@ import { COMPANY_COOKIE, brandFor } from "@/lib/brand";
 import { audit } from "@/lib/db";
 import { DEMO_MODE } from "@/lib/demo";
 import { DEMO_PASSWORD } from "@/lib/demo-seed";
+import { clearLoginFailures, loginAllowed, recordLoginFailure } from "@/lib/login-throttle";
 import { landingPath, NEXT_PARAM } from "@/lib/next-path";
 
 export async function signIn(_prev: { error?: string }, formData: FormData) {
-  const identifier = String(formData.get("email") ?? "");
-  const password = String(formData.get("password") ?? "");
+  const identifier = String(formData.get("email") ?? "").trim();
+const password = String(formData.get("password") ?? "");
 
-  if (!identifier || !password) return { error: "Enter your details and your password." };
+const failure = { error: "Those details and password do not match." };
+
+if (
+  !identifier ||
+  !password ||
+  identifier.length > 254 ||
+  password.length > 1024
+) {
+  return failure;
+}
+
+  if (!loginAllowed(identifier)) return failure;
 
   const user = authenticate(identifier, password);
   if (!user) {
-    // Deliberately vague: never reveal whether the account exists.
-    return { error: "Those details and password do not match." };
+    if (recordLoginFailure(identifier)) {
+      audit(null, "LOGIN_THROTTLED", "authentication", "", "Repeated failed sign-in attempts temporarily throttled");
+    }
+    return failure;
   }
 
+  clearLoginFailures(identifier);
   await createSession(user.id);
   audit(user.id, "SIGN_IN", "users", user.id);
+
+  if (user.must_change_password) redirect("/staff/profile?password=required");
 
   // Remember which company they came in through, so the back office opens on
   // that division. It only affects what is shown first, never what they may

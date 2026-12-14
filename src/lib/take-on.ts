@@ -1,5 +1,5 @@
 import { audit, db } from "./db";
-import { hashPassword } from "./passwords";
+import { hashPassword, temporaryPassword } from "./passwords";
 import type { User } from "./types";
 
 /**
@@ -256,49 +256,115 @@ export function verifyTakeOn(
   userId: number,
   verifierId: number,
   note: string,
-  opts: { setPasswordToId?: boolean } = {},
-): void {
+  opts: { setTemporaryPassword?: boolean } = {},
+): string | null {
   const conn = db();
-  const details = detailsFor(userId);
-  if (!details) throw new Error("There is no take-on form for that employee.");
+
+  const credential = opts.setTemporaryPassword
+    ? temporaryPassword()
+    : null;
+
+  const passwordHash = credential
+    ? hashPassword(credential)
+    : null;
 
   conn.transaction(() => {
-    conn
+    // Verify the reviewer's permissions.
+    const verifier = conn
       .prepare(
-        `UPDATE employee_details
-         SET status = 'VERIFIED', verified_at = datetime('now'), verified_by = ?, review_note = ?
-         WHERE user_id = ?`,
+        `SELECT role FROM users
+         WHERE id = ?
+         AND status != 'TERMINATED'`
       )
-      .run(verifierId, note, userId);
+      .get(verifierId) as
+      | { role: string }
+      | undefined;
 
-    conn
-      .prepare(
-        `UPDATE users SET
-           date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
-           id_number = COALESCE(NULLIF(?, ''), id_number),
-           phone = COALESCE(NULLIF(?, ''), phone),
-           emergency_contact_name = COALESCE(NULLIF(?, ''), emergency_contact_name),
-           emergency_contact_phone = COALESCE(NULLIF(?, ''), emergency_contact_phone)
-         WHERE id = ?`,
-      )
-      .run(
-        details.date_of_birth ?? "", details.id_number, details.cell_number,
-        details.kin_name, details.kin_phone, userId,
+    if (
+      !verifier ||
+      !["ADMIN", "MANAGER"].includes(verifier.role)
+    ) {
+      throw new Error("You are not authorized to verify take-on forms.");
+    }
+
+    if (credential && verifier.role !== "ADMIN") {
+      throw new Error(
+        "Only administrators may reset employee passwords."
       );
+    }
+
+    const details = detailsFor(userId);
+
+    if (!details) {
+      throw new Error(
+        "There is no take-on form for that employee."
+      );
+    }
+
+    // Mark the take-on form as verified.
+    conn.prepare(
+      `UPDATE employee_details
+       SET status = 'VERIFIED',
+           verified_at = datetime('now'),
+           verified_by = ?,
+           review_note = ?
+       WHERE user_id = ?`
+    ).run(verifierId, note, userId);
+
+    // Update the employee's personal information.
+    const result = conn.prepare(
+      `UPDATE users SET
+         date_of_birth = COALESCE(NULLIF(?, ''), date_of_birth),
+         id_number = COALESCE(NULLIF(?, ''), id_number),
+         phone = COALESCE(NULLIF(?, ''), phone),
+         emergency_contact_name = COALESCE(NULLIF(?, ''), emergency_contact_name),
+         emergency_contact_phone = COALESCE(NULLIF(?, ''), emergency_contact_phone)
+       WHERE id = ?`
+    ).run(
+      details.date_of_birth ?? "",
+      details.id_number,
+      details.cell_number,
+      details.kin_name,
+      details.kin_phone,
+      userId
+    );
+
+    if (result.changes !== 1) {
+      throw new Error("Employee account not found.");
+    }
+
+    audit(
+      verifierId,
+      "TAKE_ON_VERIFIED",
+      "employee_details",
+      userId
+    );
+
+    // Apply the optional temporary password.
+    if (passwordHash) {
+      conn.prepare(
+        `UPDATE users
+         SET password_hash = ?,
+             must_change_password = 1
+         WHERE id = ?`
+      ).run(passwordHash, userId);
+
+      // Revoke all existing employee sessions.
+      conn.prepare(
+        `DELETE FROM sessions WHERE user_id = ?`
+      ).run(userId);
+
+      audit(
+        verifierId,
+        "PASSWORD_TEMPORARY_SET",
+        "users",
+        userId,
+        "on take-on verification"
+      );
+    }
   })();
 
-  audit(verifierId, "TAKE_ON_VERIFIED", "employee_details", userId);
-
-  // The identity number just verified is, by company policy, their password.
-  // Done here so the 64 people imported without one get theirs the moment HR
-  // accepts the form, rather than needing a second step.
-  if (opts.setPasswordToId && details.id_number.replace(/\s/g, "")) {
-    conn
-      .prepare(`UPDATE users SET password_hash = ? WHERE id = ?`)
-      .run(hashPassword(details.id_number.replace(/\s/g, "")), userId);
-    conn.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
-    audit(verifierId, "PASSWORD_SET_TO_ID", "users", userId, "on take-on verification");
-  }
+  return credential;
 }
 
 /** Sends the form back for correction, with a note saying what is wrong. */

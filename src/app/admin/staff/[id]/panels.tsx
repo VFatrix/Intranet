@@ -72,27 +72,16 @@ export function BalanceAdjuster({
 
 export function PasswordReset({
   userId,
-  name,
-  hasIdNumber,
 }: {
   userId: number;
-  name: string;
-  hasIdNumber: boolean;
 }) {
   const [state, action, pending] = useActionState(resetStaffPassword, { errors: [] } as StaffFormState);
 
   return (
     <Card title="Reset password">
-      <p className="mb-3 text-sm text-ink-600">
-        Company policy is that a staff member&rsquo;s password is their identity number.
-        {hasIdNumber
-          ? ` Resetting sets ${name}'s password back to it and signs them out of every device.`
-          : ` There is no identity number on ${name}'s record yet, so a temporary password is issued instead — set it to their ID once it is on file.`}
-      </p>
+      <p className="mb-3 text-sm text-ink-600">A reset issues a secure temporary password. The employee must choose a new password at next sign-in.</p>
 
-      {state.temporaryPassword === "ID" ? (
-        <Alert tone="success">Password set to their identity number. They have been signed out everywhere.</Alert>
-      ) : state.temporaryPassword ? (
+      {state.temporaryPassword ? (
         <Alert tone="success">
           Temporary password:{" "}
           <code className="rounded bg-white/70 px-1.5 py-0.5 font-mono font-bold">{state.temporaryPassword}</code>
@@ -103,15 +92,8 @@ export function PasswordReset({
       <div className="mt-3 flex flex-wrap gap-2">
         <form action={action}>
           <input type="hidden" name="id" value={userId} />
-          <button type="submit" className="btn-secondary" disabled={pending || !hasIdNumber}>
-            {pending ? "Resetting…" : "Set password to ID number"}
-          </button>
-        </form>
-        <form action={action}>
-          <input type="hidden" name="id" value={userId} />
-          <input type="hidden" name="mode" value="temporary" />
           <button type="submit" className="btn-secondary" disabled={pending}>
-            Issue a temporary password
+            Reset password
           </button>
         </form>
       </div>

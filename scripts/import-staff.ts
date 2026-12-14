@@ -76,12 +76,7 @@ const weeks = conn
   .all() as { days: number; n: number }[];
 console.log(`\n  working week: ${weeks.map((w) => `${w.n} on ${w.days} days`).join(", ")}`);
 
-const byId = result.created.filter((c) => c.passwordIsIdNumber);
-const temporary = result.created.filter((c) => !c.passwordIsIdNumber);
-
-if (byId.length > 0) {
-  console.log(`\n${byId.length} new account(s) sign in with their identity number, per company policy.`);
-}
+const temporary = result.created;
 
 if (temporary.length > 0) {
   const out = path.join(path.dirname(file), "temporary-passwords.csv");
@@ -92,7 +87,7 @@ if (temporary.length > 0) {
         .map((c) => `${c.employeeNumber},"${c.name}",${c.signInWith},${c.password}`)
         .join("\n") + "\n",
   );
-  console.log(`\n${temporary.length} new account(s) had no identity number in the file, so a temporary password stands in.`);
+  console.log(`\n${temporary.length} new account(s) were issued temporary passwords and must change them at first sign-in.`);
   console.log(`Written to: ${out}`);
-  console.log("Hand these out, then delete the file. Set their password to their ID once it is on record.");
+  console.log("Hand these out in person, then delete the file.");
 }

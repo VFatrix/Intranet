@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { safeNext } from "@/lib/next-path";
 import { GATE_COOKIE } from "@/middleware";
 import { DEMO_MODE } from "@/lib/demo";
+import { acceptsDemoPasscode, demoGateToken } from "@/lib/demo-gate";
 
 /**
  * Checks the shared passcode for the demonstration copy and, if it is right,
@@ -13,13 +14,14 @@ import { DEMO_MODE } from "@/lib/demo";
  */
 export async function unlock(_prev: { error?: string }, formData: FormData) {
   const expected = process.env.DEMO_PASSCODE ?? "";
-  if (!DEMO_MODE || !expected) redirect("/");
+  if (!DEMO_MODE) redirect("/");
+  if (!expected) return { error: "The demonstration is unavailable. Contact the person who sent you the link." };
 
   const given = String(formData.get("passcode") ?? "").trim();
-  if (given !== expected) return { error: "That is not the passcode. Ask whoever sent you the link." };
+  if (!acceptsDemoPasscode(expected, given)) return { error: "That is not the passcode. Ask whoever sent you the link." };
 
   const jar = await cookies();
-  jar.set(GATE_COOKIE, expected, {
+  jar.set(GATE_COOKIE, await demoGateToken(expected), {
     httpOnly: true,
     sameSite: "lax",
     secure: process.env.NODE_ENV === "production" && process.env.ALLOW_INSECURE_COOKIES !== "true",

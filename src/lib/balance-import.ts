@@ -272,6 +272,22 @@ export function applyBalances(
   const clear = conn.prepare(
     `DELETE FROM leave_ledger WHERE user_id = ? AND leave_type_id = ? AND entry_type = 'OPENING'`,
   );
+  const hasAllocatedOpeningCredit = conn.prepare(
+    `SELECT 1 FROM leave_ledger credit
+     WHERE credit.user_id = ? AND credit.leave_type_id = ? AND credit.entry_type = 'OPENING'
+       AND (
+         EXISTS (SELECT 1 FROM leave_ledger_allocations a WHERE a.credit_ledger_id = credit.id)
+         OR EXISTS (
+           SELECT 1 FROM leave_ledger debit
+           WHERE debit.user_id = credit.user_id AND debit.leave_type_id = credit.leave_type_id
+             AND debit.days < 0
+             AND NOT EXISTS (
+               SELECT 1 FROM leave_ledger_allocation_batches b WHERE b.debit_ledger_id = debit.id
+             )
+         )
+       )
+     LIMIT 1`,
+  );
   const insert = conn.prepare(
     `INSERT INTO leave_ledger (user_id, leave_type_id, entry_type, days, effective_date, period, description, created_by)
      VALUES (?, ?, 'OPENING', ?, ?, NULL, ?, ?)`,
@@ -279,11 +295,18 @@ export function applyBalances(
 
   const result: BalanceResult = { loaded: 0, entries: 0, replaced: 0 };
 
-  conn.transaction(() => {
+  const apply = conn.transaction(() => {
     for (const row of preview.rows) {
       if (row.action !== "LOAD" || row.userId === null) continue;
       for (const entry of row.entries) {
-        if (options.replace) result.replaced += clear.run(row.userId, entry.type.id).changes;
+        if (options.replace) {
+          if (hasAllocatedOpeningCredit.get(row.userId, entry.type.id)) {
+            throw new Error(
+              `Cannot replace the opening ${entry.type.name} balance for ${row.employeeNumber}: it has already been used by leave or expiry entries. Preserve the ledger history and reconcile the new figure as an adjustment.`,
+            );
+          }
+          result.replaced += clear.run(row.userId, entry.type.id).changes;
+        }
         insert.run(
           row.userId,
           entry.type.id,
@@ -303,7 +326,8 @@ export function applyBalances(
       "",
       `${result.entries} entries for ${result.loaded} employees as at ${preview.asAt}`,
     );
-  })();
+  });
+  apply.immediate();
 
   return result;
 }

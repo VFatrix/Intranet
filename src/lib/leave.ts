@@ -1,4 +1,5 @@
 import { audit, db } from "./db";
+import { businessToday } from "./date-utils";
 import { accrualFrom } from "./settings";
 import { describeRestDays, restDaysOrDefault, type RestDays } from "./rest-days";
 import {
@@ -42,9 +43,9 @@ export function restDaysOf(userId: number): RestDays {
   return restDaysOrDefault(row?.rest_days, row?.work_days_per_week ?? 5);
 }
 
-/**
- * Whether this employee works a rotating roster rather than set days.
+/**his employee works a rotating roster rather than set days.
  *
+ * Whether t
  * Only staff on hours and shifts do. Everybody else has fixed days, so for
  * them the rest days above are the answer and this is false.
  */
@@ -205,8 +206,32 @@ export function expiresOn(creditISO: string, months: number): string {
 
 /** One credit still standing after everything taken has been worked off it. */
 interface SurvivingCredit {
+  id: number;
   date: string;
   days: number;
+}
+
+interface PlannedCreditAllocation {
+  creditLedgerId: number;
+  days: number;
+}
+
+interface DebitAllocationPlan {
+  allocations: PlannedCreditAllocation[];
+  unallocatedDays: number;
+}
+
+const ATTENDANCE_FIELDS = [
+  "id", "user_id", "work_date", "status", "clock_in", "clock_out", "hours_worked", "notes", "source",
+  "clock_in_lat", "clock_in_lng", "clock_in_accuracy", "clock_in_location_id", "clock_in_distance",
+  "clock_in_in_fence", "clock_out_lat", "clock_out_lng", "clock_out_accuracy", "clock_out_distance",
+  "clock_out_in_fence", "location_flag_note", "marked_by", "created_at", "updated_at",
+] as const;
+
+type AttendanceSnapshot = Record<(typeof ATTENDANCE_FIELDS)[number], unknown>;
+
+function attendanceSnapshot(row: Record<string, unknown>): AttendanceSnapshot {
+  return Object.fromEntries(ATTENDANCE_FIELDS.map((field) => [field, row[field]])) as AttendanceSnapshot;
 }
 
 /**
@@ -220,28 +245,148 @@ interface SurvivingCredit {
  * each of those days has been held.
  */
 function survivingCredits(userId: number, leaveTypeId: number): SurvivingCredit[] {
-  const rows = db()
+  const conn = db();
+  const rows = conn
     .prepare(
-      `SELECT days, effective_date FROM leave_ledger
+      `SELECT id, entry_type, days, effective_date FROM leave_ledger
        WHERE user_id = ? AND leave_type_id = ?
        ORDER BY effective_date, id`,
     )
-    .all(userId, leaveTypeId) as { days: number; effective_date: string }[];
+    .all(userId, leaveTypeId) as {
+      id: number; entry_type: string; days: number; effective_date: string;
+    }[];
 
-  let owed = 0;
-  for (const r of rows) if (r.days < 0) owed += -r.days;
+  const reversals = conn
+    .prepare(
+      `SELECT r.reversal_ledger_id, r.original_ledger_id
+       FROM leave_ledger_reversals r
+       JOIN leave_ledger original ON original.id = r.original_ledger_id
+       WHERE original.user_id = ? AND original.leave_type_id = ?`,
+    )
+    .all(userId, leaveTypeId) as { reversal_ledger_id: number; original_ledger_id: number }[];
+  const reversedOriginals = new Set(reversals.map((r) => r.original_ledger_id));
+  const reversalRows = new Set(reversals.map((r) => r.reversal_ledger_id));
+
+  const batches = conn
+    .prepare(
+      `SELECT b.debit_ledger_id, b.unallocated_days
+       FROM leave_ledger_allocation_batches b
+       JOIN leave_ledger debit ON debit.id = b.debit_ledger_id
+       WHERE debit.user_id = ? AND debit.leave_type_id = ?`,
+    )
+    .all(userId, leaveTypeId) as { debit_ledger_id: number; unallocated_days: number }[];
+  const batchByDebit = new Map(batches.map((b) => [b.debit_ledger_id, b.unallocated_days]));
+  const allocationRows = conn
+    .prepare(
+      `SELECT a.debit_ledger_id, a.credit_ledger_id, a.days
+       FROM leave_ledger_allocations a
+       JOIN leave_ledger debit ON debit.id = a.debit_ledger_id
+       WHERE debit.user_id = ? AND debit.leave_type_id = ?`,
+    )
+    .all(userId, leaveTypeId) as { debit_ledger_id: number; credit_ledger_id: number; days: number }[];
+
+  const credits = rows.filter((r) => r.days > 0 && !reversalRows.has(r.id));
+  const remaining = new Map(credits.map((r) => [r.id, r.days]));
+
+  // Old ledger debits have no lot-allocation record. Retain their established
+  // FIFO treatment without attempting to manufacture historical allocations.
+  let legacyOwed = 0;
+  for (const r of rows) {
+    if (r.days < 0 && !reversedOriginals.has(r.id) && !batchByDebit.has(r.id)) {
+      legacyOwed += -r.days;
+    }
+  }
+
+  const consumeFIFO = (days: number) => {
+    let owed = days;
+    for (const credit of credits) {
+      if (owed <= 0) break;
+      const available = remaining.get(credit.id) ?? 0;
+      const used = Math.min(available, owed);
+      remaining.set(credit.id, available - used);
+      owed -= used;
+    }
+    return owed;
+  };
+  consumeFIFO(legacyOwed);
+
+  let unallocatedOwed = 0;
+  for (const batch of batches) {
+    if (reversedOriginals.has(batch.debit_ledger_id)) continue;
+    unallocatedOwed += batch.unallocated_days;
+  }
+  for (const allocation of allocationRows) {
+    if (reversedOriginals.has(allocation.debit_ledger_id)) continue;
+    const available = remaining.get(allocation.credit_ledger_id) ?? 0;
+    remaining.set(allocation.credit_ledger_id, Math.max(0, available - allocation.days));
+  }
+  consumeFIFO(unallocatedOwed);
 
   const out: SurvivingCredit[] = [];
   for (const r of rows) {
-    if (r.days <= 0) continue;
-    if (owed >= r.days) {
-      owed -= r.days;
-      continue;
-    }
-    out.push({ date: r.effective_date, days: round(r.days - owed) });
-    owed = 0;
+    // Reversal ledger rows restore the balance but are not new credits: the
+    // original TAKEN movement is removed from the expiry calculation instead.
+    if (r.days <= 0 || reversalRows.has(r.id)) continue;
+    const available = remaining.get(r.id) ?? 0;
+    if (available > 0) out.push({ id: r.id, date: r.effective_date, days: available });
   }
   return out;
+}
+
+function planDebitAllocation(credits: SurvivingCredit[], debitDays: number): DebitAllocationPlan {
+  let unallocatedDays = debitDays;
+  const allocations: PlannedCreditAllocation[] = [];
+  for (const credit of credits) {
+    if (unallocatedDays <= 0) break;
+    const days = Math.min(credit.days, unallocatedDays);
+    if (days > 0) allocations.push({ creditLedgerId: credit.id, days });
+    unallocatedDays -= days;
+  }
+  return { allocations, unallocatedDays: Math.max(0, unallocatedDays) };
+}
+
+function planDebitFor(userId: number, leaveTypeId: number, debitDays: number): DebitAllocationPlan {
+  return planDebitAllocation(survivingCredits(userId, leaveTypeId), debitDays);
+}
+
+function saveDebitAllocation(
+  conn: ReturnType<typeof db>,
+  debitLedgerId: number | bigint,
+  plan: DebitAllocationPlan,
+): void {
+  conn
+    .prepare(`INSERT INTO leave_ledger_allocation_batches (debit_ledger_id, unallocated_days) VALUES (?, ?)`)
+    .run(debitLedgerId, plan.unallocatedDays);
+  const insert = conn.prepare(
+    `INSERT INTO leave_ledger_allocations (debit_ledger_id, credit_ledger_id, days) VALUES (?, ?, ?)`,
+  );
+  for (const allocation of plan.allocations) {
+    insert.run(debitLedgerId, allocation.creditLedgerId, allocation.days);
+  }
+}
+
+/** Record an admin balance adjustment and allocate deductions to dated credits. */
+export function recordLeaveAdjustment(
+  userId: number,
+  leaveTypeId: number,
+  days: number,
+  reason: string,
+  actorId: number,
+): void {
+  const conn = db();
+  const adjust = conn.transaction(() => {
+    const allocationPlan = days < 0 ? planDebitFor(userId, leaveTypeId, -days) : null;
+    const result = conn
+      .prepare(
+        `INSERT INTO leave_ledger
+           (user_id, leave_type_id, entry_type, days, effective_date, description, created_by)
+         VALUES (?, ?, 'ADJUSTMENT', ?, date('now'), ?, ?)`,
+      )
+      .run(userId, leaveTypeId, days, reason, actorId);
+    if (allocationPlan) saveDebitAllocation(conn, result.lastInsertRowid, allocationPlan);
+    audit(actorId, "LEAVE_BALANCE_ADJUSTED", "leave_ledger", result.lastInsertRowid, `${days} day(s): ${reason}`);
+  });
+  adjust.immediate();
 }
 
 /**
@@ -511,11 +656,13 @@ export function runMonthlyAccrual(year: number, month: number, actorId: number |
           if (rollsOverThisMonth && !rolloverHandled) {
             const remaining = balanceFor(person.id, lt.id)?.balance ?? 0;
             if (remaining > 0) {
-              forfeit.run(
+              const allocationPlan = planDebitFor(person.id, lt.id, remaining);
+              const forfeiture = forfeit.run(
                 person.id, lt.id, -remaining, cycle.start, null,
                 `Unused days forfeited at the end of the ${lt.cycle_months}-month ${lt.name.toLowerCase()} cycle`,
                 actorId,
               );
+              saveDebitAllocation(conn, forfeiture.lastInsertRowid, allocationPlan);
               result.lines.push(
                 `${person.first_name} ${person.last_name} — ${lt.name}: ${round(remaining)} day(s) forfeited, new cycle from ${cycle.start}`,
               );
@@ -527,13 +674,17 @@ export function runMonthlyAccrual(year: number, month: number, actorId: number |
         // this month is credited, so the ceiling below sees the room freed up.
         const carryMonths = carryOverMonths(lt);
         if (carryMonths > 0) {
-          const stale = staleDays(person.id, lt.id, expiryCutoff(monthEnd, carryMonths));
+          const cutoff = expiryCutoff(monthEnd, carryMonths);
+          const staleCredits = survivingCredits(person.id, lt.id).filter((credit) => credit.date <= cutoff);
+          const stale = round(staleCredits.reduce((sum, credit) => sum + credit.days, 0));
           if (stale > 0) {
-            forfeit.run(
+            const allocationPlan = planDebitAllocation(staleCredits, stale);
+            const forfeiture = forfeit.run(
               person.id, lt.id, -stale, monthEnd, period,
               `${lt.name} unused for ${carryMonths} months and expired`,
               actorId,
             );
+            saveDebitAllocation(conn, forfeiture.lastInsertRowid, allocationPlan);
             result.lines.push(
               `${person.first_name} ${person.last_name} — ${lt.name}: ${stale} day(s) expired, carried longer than ${carryMonths} months`,
             );
@@ -577,10 +728,10 @@ export function runMonthlyAccrual(year: number, month: number, actorId: number |
         }
       }
     }
+    audit(actorId, "LEAVE_ACCRUAL_RUN", "leave_ledger", period, `${result.created} credited, ${result.skipped} skipped`);
   });
 
   run();
-  audit(actorId, "LEAVE_ACCRUAL_RUN", "leave_ledger", period, `${result.created} credited, ${result.skipped} skipped`);
   return result;
 }
 
@@ -695,66 +846,152 @@ export function validateLeaveRequest(input: LeaveRequestInput, ignoreRequestId?:
   return errors;
 }
 
-export function createLeaveRequest(input: LeaveRequestInput): number {
-  const days = countWorkingDays(
-    input.startDate, input.endDate, input.halfDayStart, input.halfDayEnd,
-    workWeekOf(input.userId), restDaysOf(input.userId), worksRosterOf(input.userId),
-  );
-  const reference = nextReference();
 
-  const info = db()
-    .prepare(
-      `INSERT INTO leave_requests
-        (reference, user_id, leave_type_id, start_date, end_date, half_day_start, half_day_end,
-         working_days, reason, handover_notes, contact_number, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
-    )
-    .run(
-      reference,
-      input.userId,
-      input.leaveTypeId,
+export function createLeaveRequest(input: LeaveRequestInput): number {
+  const conn = db();
+
+  const create = conn.transaction(() => {
+    // Validate inside the write transaction so another request cannot
+    // be inserted between the overlap check and this insert.
+    const errors = validateLeaveRequest(input);
+
+    if (errors.length > 0) {
+      throw new Error(errors.join(" "));
+    }
+
+    const days = countWorkingDays(
       input.startDate,
       input.endDate,
-      input.halfDayStart ? 1 : 0,
-      input.halfDayEnd ? 1 : 0,
-      days,
-      input.reason.trim(),
-      input.handoverNotes.trim(),
-      input.contactNumber.trim(),
+      input.halfDayStart,
+      input.halfDayEnd,
+      workWeekOf(input.userId),
+      restDaysOf(input.userId),
+      worksRosterOf(input.userId),
     );
 
-  audit(input.userId, "LEAVE_REQUESTED", "leave_requests", info.lastInsertRowid, `${reference}, ${days} day(s)`);
-  return Number(info.lastInsertRowid);
+    const reference = nextReference();
+
+    const info = conn
+      .prepare(
+        `INSERT INTO leave_requests
+          (reference, user_id, leave_type_id, start_date, end_date,
+           half_day_start, half_day_end, working_days, reason,
+           handover_notes, contact_number, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')`,
+      )
+      .run(
+        reference,
+        input.userId,
+        input.leaveTypeId,
+        input.startDate,
+        input.endDate,
+        input.halfDayStart ? 1 : 0,
+        input.halfDayEnd ? 1 : 0,
+        days,
+        input.reason.trim(),
+        input.handoverNotes.trim(),
+        input.contactNumber.trim(),
+      );
+
+    audit(
+      input.userId,
+      "LEAVE_REQUESTED",
+      "leave_requests",
+      info.lastInsertRowid,
+      `${reference}, ${days} day(s)`,
+    );
+
+    return Number(info.lastInsertRowid);
+  });
+
+  return create.immediate();
 }
+
 
 /**
  * Approving does three things at once: stamps the decision, deducts the days
  * from the ledger, and writes the dates onto the attendance register so the
  * register and the leave calendar can never disagree.
  */
-export function approveLeaveRequest(requestId: number, approverId: number, note: string): void {
+export function approveLeaveRequest(
+  requestId: number,
+  approverId: number,
+  note: string,
+): void {
   const conn = db();
-  const req = conn.prepare(`SELECT * FROM leave_requests WHERE id = ?`).get(requestId) as LeaveRequest | undefined;
-  if (!req) throw new Error("Leave request not found.");
-  if (req.status !== "PENDING") throw new Error("That request has already been decided.");
 
-  const type = leaveType(req.leave_type_id);
-  const workWeek = workWeekOf(req.user_id);
-  const context = workingDayContext();
+  const approve = conn.transaction(() => {
+    const req = conn
+      .prepare(`SELECT * FROM leave_requests WHERE id = ?`)
+      .get(requestId) as LeaveRequest | undefined;
 
-  conn.transaction(() => {
-    conn
+    if (!req) {
+      throw new Error("Leave request not found.");
+    }
+
+    if (req.status !== "PENDING") {
+      throw new Error("That request has already been decided.");
+    }
+
+    if (req.user_id === approverId) {
+      throw new Error("You cannot approve your own leave.");
+    }
+
+
+    // Approval must independently enforce the no-overlap rule.
+    // A pending request may have been inserted by an older code path,
+    // an import, or a concurrent operation.
+    const overlappingApproval = conn
+      .prepare(
+        `SELECT id, reference
+         FROM leave_requests
+         WHERE user_id = ?
+           AND status = 'APPROVED'
+           AND id != ?
+           AND start_date <= ?
+           AND end_date >= ?
+         LIMIT 1`,
+      )
+      .get(
+        req.user_id,
+        req.id,
+        req.end_date,
+        req.start_date,
+      ) as { id: number; reference: string } | undefined;
+
+    if (overlappingApproval) {
+      throw new Error(
+        `This request overlaps approved leave ${overlappingApproval.reference}.`,
+      );
+    }
+
+
+
+    const type = leaveType(req.leave_type_id);
+    const workWeek = workWeekOf(req.user_id);
+    const context = workingDayContext();
+    const allocationPlan = planDebitFor(req.user_id, req.leave_type_id, req.working_days);
+
+    const result = conn
       .prepare(
         `UPDATE leave_requests
-         SET status = 'APPROVED', decided_by = ?, decided_at = datetime('now'), decision_note = ?
-         WHERE id = ?`,
+         SET status = 'APPROVED',
+             decided_by = ?,
+             decided_at = datetime('now'),
+             decision_note = ?
+         WHERE id = ? AND status = 'PENDING'`,
       )
       .run(approverId, note, requestId);
 
-    conn
+    if (result.changes !== 1) {
+      throw new Error("That request has already been decided.");
+    }
+
+    const taken = conn
       .prepare(
         `INSERT INTO leave_ledger
-           (user_id, leave_type_id, entry_type, days, effective_date, description, leave_request_id, created_by)
+           (user_id, leave_type_id, entry_type, days,
+            effective_date, description, leave_request_id, created_by)
          VALUES (?, ?, 'TAKEN', ?, ?, ?, ?, ?)`,
       )
       .run(
@@ -766,64 +1003,314 @@ export function approveLeaveRequest(requestId: number, approverId: number, note:
         req.id,
         approverId,
       );
+    saveDebitAllocation(conn, taken.lastInsertRowid, allocationPlan);
 
-    // Mark the register. SICK leave shows as SICK so the daily view reads true.
     const status = type?.code === "SICK" ? "SICK" : "LEAVE";
+
     const mark = conn.prepare(
-      `INSERT INTO attendance (user_id, work_date, status, notes, marked_by)
-       VALUES (?, ?, ?, ?, ?)
+      `INSERT INTO attendance
+         (user_id, work_date, status, notes, source, marked_by)
+       VALUES (?, ?, ?, ?, 'SYSTEM', ?)
        ON CONFLICT (user_id, work_date) DO UPDATE SET
          status = excluded.status,
          notes = excluded.notes,
+         source = 'SYSTEM',
          marked_by = excluded.marked_by,
          updated_at = datetime('now')`,
     );
+
+    const saveSnapshot = conn.prepare(
+      `INSERT INTO leave_attendance_snapshots
+         (leave_request_id, work_date, original_row, applied_row)
+       VALUES (?, ?, ?, ?)`,
+    );
+
     for (const day of eachDay(req.start_date, req.end_date)) {
       if (!isWorkingDay(day, workWeek, context)) continue;
-      mark.run(req.user_id, day, status, `Approved leave ${req.reference}`, approverId);
+
+      const original = conn
+        .prepare(`SELECT * FROM attendance WHERE user_id = ? AND work_date = ?`)
+        .get(req.user_id, day) as Record<string, unknown> | undefined;
+
+      mark.run(
+        req.user_id,
+        day,
+        status,
+        `Approved leave ${req.reference}`,
+        approverId,
+      );
+
+      const applied = conn
+        .prepare(`SELECT * FROM attendance WHERE user_id = ? AND work_date = ?`)
+        .get(req.user_id, day) as Record<string, unknown>;
+      saveSnapshot.run(
+        req.id,
+        day,
+        original ? JSON.stringify(attendanceSnapshot(original)) : null,
+        JSON.stringify(attendanceSnapshot(applied)),
+      );
     }
-  })();
 
-  audit(approverId, "LEAVE_APPROVED", "leave_requests", requestId, req.reference);
-}
-
-export function declineLeaveRequest(requestId: number, approverId: number, note: string): void {
-  const conn = db();
-  const req = conn.prepare(`SELECT * FROM leave_requests WHERE id = ?`).get(requestId) as LeaveRequest | undefined;
-  if (!req) throw new Error("Leave request not found.");
-  if (req.status !== "PENDING") throw new Error("That request has already been decided.");
-
-  conn
-    .prepare(
-      `UPDATE leave_requests
-       SET status = 'DECLINED', decided_by = ?, decided_at = datetime('now'), decision_note = ?
-       WHERE id = ?`,
-    )
-    .run(approverId, note, requestId);
-
-  audit(approverId, "LEAVE_DECLINED", "leave_requests", requestId, req.reference);
-}
-
-/** Withdrawing an approved request returns the days and clears the register. */
-export function cancelLeaveRequest(requestId: number, actorId: number): void {
-  const conn = db();
-  const req = conn.prepare(`SELECT * FROM leave_requests WHERE id = ?`).get(requestId) as LeaveRequest | undefined;
-  if (!req) throw new Error("Leave request not found.");
-  if (req.status === "CANCELLED" || req.status === "DECLINED") return;
-
-  conn.transaction(() => {
-    conn.prepare(`UPDATE leave_requests SET status = 'CANCELLED' WHERE id = ?`).run(requestId);
-    // Deleting the TAKEN row hands the days straight back to the balance.
-    conn.prepare(`DELETE FROM leave_ledger WHERE leave_request_id = ?`).run(requestId);
     conn
       .prepare(
-        `DELETE FROM attendance
-         WHERE user_id = ? AND work_date BETWEEN ? AND ? AND notes = ?`,
+        `INSERT INTO audit_log
+           (actor_id, action, entity, entity_id, detail)
+         VALUES (?, ?, ?, ?, ?)`,
       )
-      .run(req.user_id, req.start_date, req.end_date, `Approved leave ${req.reference}`);
-  })();
+      .run(
+        approverId,
+        "LEAVE_APPROVED",
+        "leave_requests",
+        String(requestId),
+        req.reference,
+      );
+  });
+  approve.immediate();
+}
 
-  audit(actorId, "LEAVE_CANCELLED", "leave_requests", requestId, req.reference);
+export function declineLeaveRequest(
+  requestId: number,
+  approverId: number,
+  note: string,
+): void {
+  const conn = db();
+
+  if (!note.trim()) {
+    throw new Error("A reason is required when declining leave.");
+  }
+
+  const decline = conn.transaction(() => {
+    const req = conn
+      .prepare(`SELECT * FROM leave_requests WHERE id = ?`)
+      .get(requestId) as LeaveRequest | undefined;
+
+    if (!req) {
+      throw new Error("Leave request not found.");
+    }
+
+    if (req.status !== "PENDING") {
+      throw new Error("That request has already been decided.");
+    }
+
+    if (req.user_id === approverId) {
+      throw new Error("You cannot decide your own leave.");
+    }
+
+    const result = conn
+      .prepare(
+        `UPDATE leave_requests
+         SET status = 'DECLINED',
+             decided_by = ?,
+             decided_at = datetime('now'),
+             decision_note = ?
+         WHERE id = ? AND status = 'PENDING'`,
+      )
+      .run(approverId, note.trim(), requestId);
+
+    if (result.changes !== 1) {
+      throw new Error("That request has already been decided.");
+    }
+
+    conn
+      .prepare(
+        `INSERT INTO audit_log
+           (actor_id, action, entity, entity_id, detail)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        approverId,
+        "LEAVE_DECLINED",
+        "leave_requests",
+        String(requestId),
+        req.reference,
+      );
+  });
+  decline.immediate();
+}
+
+/** Cancel a request without erasing its ledger or prior attendance history. */
+export function cancelLeaveRequest(
+  requestId: number,
+  actorId: number,
+  authority: "staff" | "manager",
+  now: Date = new Date(),
+): void {
+  const conn = db();
+
+  const cancel = conn.transaction(() => {
+    const req = conn
+      .prepare(`SELECT * FROM leave_requests WHERE id = ?`)
+      .get(requestId) as LeaveRequest | undefined;
+
+    if (!req) {
+      throw new Error("Leave request not found.");
+    }
+
+    if (req.status === "CANCELLED") {
+      return;
+    }
+
+    if (req.status === "DECLINED") {
+      throw new Error("A declined request cannot be cancelled.");
+    }
+
+    if (req.status !== "PENDING" && req.status !== "APPROVED") {
+      throw new Error("This leave request cannot be cancelled.");
+    }
+
+    const actor = conn
+      .prepare(`SELECT role FROM users WHERE id = ?`)
+      .get(actorId) as { role: string } | undefined;
+    if (!actor) throw new Error("The person cancelling this request no longer exists.");
+
+    if (authority === "manager" && actor.role !== "MANAGER" && actor.role !== "ADMIN") {
+      throw new Error("Only a manager can cancel this leave request.");
+    }
+
+   if (authority === "staff") {
+  if (req.user_id !== actorId) {
+    throw new Error("You can only withdraw your own leave request.");
+  }
+
+  const todayISO = businessToday(now);
+
+  const eligible =
+    req.status === "PENDING" ||
+    (req.status === "APPROVED" && req.start_date > todayISO);
+
+  if (!eligible) {
+    throw new Error(
+      "This leave request can no longer be withdrawn. Please contact your manager."
+    );
+  }
+}
+
+    const takenRows = conn
+      .prepare(`SELECT * FROM leave_ledger WHERE leave_request_id = ? AND entry_type = 'TAKEN' ORDER BY id`)
+      .all(requestId) as {
+        id: number; user_id: number; leave_type_id: number; days: number; effective_date: string;
+      }[];
+
+    if (req.status === "APPROVED" && takenRows.length === 0) {
+      throw new Error("This approved request has no linked leave deduction, so it cannot be safely cancelled.");
+    }
+    if (req.status === "APPROVED") {
+      const hasUnallocatedHistory = takenRows.some((taken) =>
+        conn.prepare(`SELECT 1 FROM leave_ledger_allocation_batches WHERE debit_ledger_id = ?`).get(taken.id) === undefined,
+      );
+      if (hasUnallocatedHistory) {
+        throw new Error(
+          "This approved request predates credit-allocation history and cannot be safely cancelled automatically. Please contact an administrator.",
+        );
+      }
+    }
+    if (req.status === "PENDING" && takenRows.length > 0) {
+      throw new Error("This pending request has an unexpected leave deduction and cannot be safely cancelled.");
+    }
+
+    const result = conn
+      .prepare(
+        `UPDATE leave_requests
+         SET status = 'CANCELLED'
+         WHERE id = ?
+           AND status = ?`,
+      )
+      .run(requestId, req.status);
+
+    if (result.changes !== 1) {
+      throw new Error("This leave request has already been changed.");
+    }
+
+    const insertReversal = conn.prepare(
+      `INSERT INTO leave_ledger
+         (user_id, leave_type_id, entry_type, days, effective_date, description, leave_request_id, created_by)
+       VALUES (?, ?, 'ADJUSTMENT', ?, ?, ?, ?, ?)`,
+    );
+    const linkReversal = conn.prepare(
+      `INSERT INTO leave_ledger_reversals (reversal_ledger_id, original_ledger_id) VALUES (?, ?)`,
+    );
+
+    for (const taken of takenRows) {
+      if (taken.days >= 0) {
+        throw new Error("The linked leave deduction is invalid; cancellation was not applied.");
+      }
+      const alreadyReversed = conn
+        .prepare(`SELECT 1 FROM leave_ledger_reversals WHERE original_ledger_id = ?`)
+        .get(taken.id);
+      if (alreadyReversed) {
+        throw new Error("This leave deduction has already been reversed; cancellation was not applied.");
+      }
+
+      const reversal = insertReversal.run(
+        taken.user_id,
+        taken.leave_type_id,
+        -taken.days,
+        taken.effective_date,
+        `Cancellation reversal for ${req.reference}`,
+        req.id,
+        actorId,
+      );
+      linkReversal.run(Number(reversal.lastInsertRowid), taken.id);
+    }
+
+    const snapshots = conn
+      .prepare(
+        `SELECT work_date, original_row, applied_row
+         FROM leave_attendance_snapshots WHERE leave_request_id = ?`,
+      )
+      .all(requestId) as { work_date: string; original_row: string | null; applied_row: string }[];
+
+    const updateAttendance = conn.prepare(
+      `UPDATE attendance SET
+         status = ?, clock_in = ?, clock_out = ?, hours_worked = ?, notes = ?, source = ?,
+         clock_in_lat = ?, clock_in_lng = ?, clock_in_accuracy = ?, clock_in_location_id = ?,
+         clock_in_distance = ?, clock_in_in_fence = ?, clock_out_lat = ?, clock_out_lng = ?,
+         clock_out_accuracy = ?, clock_out_distance = ?, clock_out_in_fence = ?,
+         location_flag_note = ?, marked_by = ?, created_at = ?, updated_at = ?
+       WHERE id = ? AND user_id = ? AND work_date = ?`,
+    );
+    const deleteAttendance = conn.prepare(
+      `DELETE FROM attendance WHERE id = ? AND user_id = ? AND work_date = ?`,
+    );
+
+    for (const snapshot of snapshots) {
+      const current = conn
+        .prepare(`SELECT * FROM attendance WHERE user_id = ? AND work_date = ?`)
+        .get(req.user_id, snapshot.work_date) as Record<string, unknown> | undefined;
+      if (!current || JSON.stringify(attendanceSnapshot(current)) !== snapshot.applied_row) continue;
+
+      if (snapshot.original_row === null) {
+        deleteAttendance.run(current.id, req.user_id, snapshot.work_date);
+        continue;
+      }
+
+      const original = JSON.parse(snapshot.original_row) as AttendanceSnapshot;
+      updateAttendance.run(
+        original.status, original.clock_in, original.clock_out, original.hours_worked, original.notes,
+        original.source, original.clock_in_lat, original.clock_in_lng, original.clock_in_accuracy,
+        original.clock_in_location_id, original.clock_in_distance, original.clock_in_in_fence,
+        original.clock_out_lat, original.clock_out_lng, original.clock_out_accuracy,
+        original.clock_out_distance, original.clock_out_in_fence, original.location_flag_note,
+        original.marked_by, original.created_at, original.updated_at, current.id, req.user_id,
+        snapshot.work_date,
+      );
+    }
+
+    conn
+      .prepare(
+        `INSERT INTO audit_log
+           (actor_id, action, entity, entity_id, detail)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        actorId,
+        "LEAVE_CANCELLED",
+        "leave_requests",
+        String(requestId),
+        req.reference,
+      );
+  });
+  cancel.immediate();
 }
 
 // ---------------------------------------------------------------------------

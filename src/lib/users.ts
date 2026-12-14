@@ -180,21 +180,21 @@ export function validateStaff(input: StaffInput, existingId?: number): string[] 
   return errors;
 }
 
-export function createStaff(actorId: number, input: StaffInput, temporaryPassword: string): number {
+export function createStaff(actorId: number, input: StaffInput, password: string, mustChangePassword = false): number {
   const info = db()
     .prepare(
       `INSERT INTO users
-        (employee_number, first_name, last_name, email, password_hash, role, division_id, pay_basis,
+        (employee_number, first_name, last_name, email, password_hash, must_change_password, role, division_id, pay_basis,
          work_days_per_week, rest_days, works_roster, annual_leave_days,
          ordinary_hours_per_day, ordinary_hours_per_week,
          job_title, department, manager_id, phone, date_of_birth, id_number,
          emergency_contact_name, emergency_contact_phone, basic_salary, probation_end_date,
          start_date, end_date, employment_type, status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.employeeNumber.trim(), input.firstName.trim(), input.lastName.trim(),
-      input.email.trim().toLowerCase(), hashPassword(temporaryPassword), input.role,
+      input.email.trim().toLowerCase(), hashPassword(password), mustChangePassword ? 1 : 0, input.role,
       input.divisionId, input.payBasis, input.workDaysPerWeek,
       input.worksRoster ? "" : formatRestDays(parseRestDays(input.restDays)),
       input.worksRoster ? 1 : 0, input.annualLeaveDays || 0,
@@ -238,36 +238,43 @@ export function updateStaff(actorId: number, id: number, input: StaffInput): voi
   audit(actorId, "STAFF_UPDATED", "users", id, `${input.firstName} ${input.lastName}`);
 }
 
-/**
- * Company policy: a staff member's password is their identity number. This
- * sets it, and returns false when there is no identity number on record yet
- * — in which case a temporary password has to do until there is.
- */
-export function setPasswordToIdNumber(actorId: number, userId: number): boolean {
-  const row = db().prepare(`SELECT id_number FROM users WHERE id = ?`).get(userId) as
-    | { id_number: string }
-    | undefined;
-  const idNumber = (row?.id_number ?? "").replace(/\s/g, "");
-  if (!idNumber) return false;
-
-  db().prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(hashPassword(idNumber), userId);
-  db().prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
-  audit(actorId, "PASSWORD_SET_TO_ID", "users", userId);
-  return true;
-}
-
 /** What a newly created account's password should be, per company policy. */
-export function initialPassword(idNumber: string): { password: string; fromId: boolean } {
-  const cleaned = (idNumber ?? "").replace(/\s/g, "");
-  if (cleaned) return { password: cleaned, fromId: true };
-  return { password: temporaryPassword(), fromId: false };
+export function initialPassword(_idNumber?: string): { password: string } {
+  return { password: temporaryPassword() };
 }
 
-export function setPassword(actorId: number, userId: number, password: string): void {
-  db().prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(hashPassword(password), userId);
-  // Force a fresh sign-in everywhere after a password change.
-  db().prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
-  audit(actorId, "PASSWORD_CHANGED", "users", userId);
+export function setPassword(
+  actorId: number,
+  userId: number,
+  password: string,
+  mustChangePassword = false
+): void {
+  const conn = db();
+  const passwordHash = hashPassword(password);
+
+  conn.transaction(() => {
+    const result = conn.prepare(
+      `UPDATE users
+       SET password_hash = ?, must_change_password = ?
+       WHERE id = ?`
+    ).run(
+      passwordHash,
+      mustChangePassword ? 1 : 0,
+      userId
+    );
+
+    if (result.changes !== 1) {
+      throw new Error("User account not found.");
+    }
+
+    // Force a fresh sign-in on all devices.
+    conn.prepare(
+      `DELETE FROM sessions WHERE user_id = ?`
+    ).run(userId);
+
+    // Record the password change.
+    audit(actorId, "PASSWORD_CHANGED", "users", userId);
+  })();
 }
 
 /**

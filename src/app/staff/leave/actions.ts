@@ -6,6 +6,7 @@ import { requireUser } from "@/lib/auth";
 import { cancelLeaveRequest, createLeaveRequest, leaveRequestById, leaveType, validateLeaveRequest } from "@/lib/leave";
 import { saveDocument } from "@/lib/documents";
 import { countWorkingDays } from "@/lib/dates";
+import { businessToday } from "@/lib/date-utils";
 
 export interface LeaveFormState {
   errors: string[];
@@ -88,15 +89,42 @@ export async function submitLeaveRequest(_prev: LeaveFormState, formData: FormDa
 
 export async function withdrawLeaveRequest(formData: FormData) {
   const user = await requireUser();
-  const id = Number(formData.get("id"));
+
+  const rawId = formData.get("id");
+  const id =
+    typeof rawId === "string" && rawId.trim() !== ""
+      ? Number(rawId)
+      : NaN;
+
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw new Error("Invalid leave request.");
+  }
+
   const request = leaveRequestById(id);
 
-  // Staff may only withdraw their own request.
-  if (!request || request.user_id !== user.id) redirect("/staff/leave");
+  // Staff may only withdraw their own requests.
+  if (!request || request.user_id !== user.id) {
+    redirect("/staff/leave");
+  }
 
-  cancelLeaveRequest(id, user.id);
+ // Use the Johannesburg business date, not UTC or server-local time.
+const todayISO = businessToday();
+
+const canWithdraw =
+  request.status === "PENDING" ||
+  (request.status === "APPROVED" && request.start_date > todayISO);
+
+if (!canWithdraw) {
+  throw new Error(
+    "This leave request can no longer be withdrawn. Please contact your manager."
+  );
+}
+
+  cancelLeaveRequest(id, user.id, "staff");
+
   revalidatePath("/staff/leave");
   revalidatePath("/admin/leave");
+
   redirect("/staff/leave?withdrawn=1");
 }
 

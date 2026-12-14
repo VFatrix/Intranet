@@ -10,7 +10,6 @@
   },
   "env": {
     "DEMO_MODE": "1",
-    "DEMO_PASSCODE": "avemel-preview",
     "DATABASE_PATH": "/tmp/avemel-demo/avemel.db",
     "UPLOAD_DIR": "/tmp/avemel-demo/uploads"
   }

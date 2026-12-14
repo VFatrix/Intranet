@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { currentUser } from "@/lib/auth";
-import { canRead, documentById, readFile } from "@/lib/documents";
+import { documentById, readFile } from "@/lib/documents";
+import { documentAccess } from "@/lib/document-access";
 
 /**
  * Documents are never served as static files — every download runs through
@@ -9,12 +10,14 @@ import { canRead, documentById, readFile } from "@/lib/documents";
  */
 export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   const user = await currentUser();
-  if (!user) return new NextResponse("Not signed in", { status: 401 });
+  if (documentAccess(user, null) === "unauthenticated") {
+    return new NextResponse("Not signed in", { status: 401 });
+  }
 
   const { id } = await params;
   const doc = documentById(Number(id));
   if (!doc) return new NextResponse("Not found", { status: 404 });
-  if (!canRead(doc, user)) return new NextResponse("Not found", { status: 404 });
+  if (documentAccess(user, doc) !== "allowed") return new NextResponse("Not found", { status: 404 });
 
   try {
     const body = readFile(doc);

@@ -34,3 +34,17 @@ demo/
 
 # Employee roster - do not upload to GitHub
 demo-roster.csv
+# Local authentication test databases
+/data/auth-test/
+
+# Local IDE settings
+.vscode/
+
+# Additional sensitive files
+.env.*
+!.env.example
+!.env.deploy.example
+*.sqlite
+*.sqlite3
+*.pem
+*.key

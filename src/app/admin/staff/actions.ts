@@ -1,15 +1,14 @@
 "use server";
 
-import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { requireAdmin, requireManager } from "@/lib/auth";
 import { temporaryPassword } from "@/lib/passwords";
 import {
-  createStaff, initialPassword, setPassword, setPasswordToIdNumber, updateStaff, validateStaff,
+  createStaff, initialPassword, setPassword, updateStaff, validateStaff,
   type StaffInput,
 } from "@/lib/users";
 import { deleteDocument, saveDocument } from "@/lib/documents";
-import { db } from "@/lib/db";
+import { recordLeaveAdjustment } from "@/lib/leave";
 import type { DocumentCategory } from "@/lib/types";
 
 function readStaffForm(formData: FormData): StaffInput {
@@ -49,6 +48,7 @@ function readStaffForm(formData: FormData): StaffInput {
 export interface StaffFormState {
   errors: string[];
   temporaryPassword?: string;
+  createdUserId?: number;
 }
 
 export async function createEmployee(_prev: StaffFormState, formData: FormData): Promise<StaffFormState> {
@@ -58,11 +58,11 @@ export async function createEmployee(_prev: StaffFormState, formData: FormData):
   const errors = validateStaff(input);
   if (errors.length > 0) return { errors };
 
-  const { password, fromId } = initialPassword(input.idNumber);
-  const id = createStaff(admin.id, input, password);
+  const { password } = initialPassword(input.idNumber);
+  const id = createStaff(admin.id, input, password, true);
 
   revalidatePath("/admin/staff");
-  redirect(`/admin/staff/${id}?created=${fromId ? "id" : encodeURIComponent(password)}`);
+  return { errors: [], temporaryPassword: password, createdUserId: id };
 }
 
 export async function saveEmployee(_prev: StaffFormState, formData: FormData): Promise<StaffFormState> {
@@ -80,22 +80,38 @@ export async function saveEmployee(_prev: StaffFormState, formData: FormData): P
   return { errors: [] };
 }
 
-export async function resetStaffPassword(_prev: StaffFormState, formData: FormData): Promise<StaffFormState> {
+export async function resetStaffPassword(
+  _prev: StaffFormState,
+  formData: FormData
+): Promise<StaffFormState> {
   const admin = await requireAdmin();
   const id = Number(formData.get("id"));
 
-  // Company policy first: the password is the identity number. Only when
-  // there is none on record does a temporary password stand in.
-  if (formData.get("mode") !== "temporary" && setPasswordToIdNumber(admin.id, id)) {
-    revalidatePath(`/admin/staff/${id}`);
-    return { errors: [], temporaryPassword: "ID" };
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    return { errors: ["Invalid employee account."] };
   }
 
   const password = temporaryPassword();
-  setPassword(admin.id, id, password);
+
+  try {
+    setPassword(admin.id, id, password, true);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "User account not found."
+    ) {
+      return { errors: ["Employee account not found."] };
+    }
+
+    throw error;
+  }
 
   revalidatePath(`/admin/staff/${id}`);
-  return { errors: [], temporaryPassword: password };
+
+  return {
+    errors: [],
+    temporaryPassword: password,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -165,12 +181,7 @@ export async function adjustLeaveBalance(_prev: { error?: string; ok?: string },
   if (!Number.isFinite(days) || days === 0) return { error: "Enter the number of days to add or take away." };
   if (!reason) return { error: "Give a reason — this is written to the employee's leave record." };
 
-  db()
-    .prepare(
-      `INSERT INTO leave_ledger (user_id, leave_type_id, entry_type, days, effective_date, description, created_by)
-       VALUES (?, ?, 'ADJUSTMENT', ?, date('now'), ?, ?)`,
-    )
-    .run(userId, leaveTypeId, days, reason, admin.id);
+  recordLeaveAdjustment(userId, leaveTypeId, days, reason, admin.id);
 
   revalidatePath(`/admin/staff/${userId}`);
   revalidatePath("/admin/balances");

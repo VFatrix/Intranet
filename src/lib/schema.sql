@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS users (
   last_name         TEXT    NOT NULL,
   email             TEXT    NOT NULL UNIQUE,
   password_hash     TEXT    NOT NULL,
+  must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (must_change_password IN (0, 1)),
   role              TEXT    NOT NULL DEFAULT 'STAFF'
                             CHECK (role IN ('STAFF', 'MANAGER', 'ADMIN')),
   division_id       INTEGER REFERENCES divisions(id) ON DELETE SET NULL,
@@ -219,6 +220,39 @@ CREATE INDEX IF NOT EXISTS idx_ledger_user ON leave_ledger(user_id, leave_type_i
 CREATE UNIQUE INDEX IF NOT EXISTS uq_ledger_accrual
   ON leave_ledger(user_id, leave_type_id, period)
   WHERE entry_type = 'ACCRUAL';
+
+-- A cancellation posts a compensating ADJUSTMENT and links it to the TAKEN
+-- entry it reverses. One reversal per original movement prevents double credit.
+CREATE TABLE IF NOT EXISTS leave_ledger_reversals (
+  reversal_ledger_id INTEGER PRIMARY KEY REFERENCES leave_ledger(id) ON DELETE CASCADE,
+  original_ledger_id INTEGER NOT NULL UNIQUE REFERENCES leave_ledger(id) ON DELETE CASCADE,
+  CHECK (reversal_ledger_id != original_ledger_id)
+);
+
+-- Record which dated credit lots each new debit consumes. The batch row also
+-- records a deficit when negative leave exceeds the credits held at the time.
+CREATE TABLE IF NOT EXISTS leave_ledger_allocation_batches (
+  debit_ledger_id INTEGER PRIMARY KEY REFERENCES leave_ledger(id) ON DELETE CASCADE,
+  unallocated_days REAL NOT NULL DEFAULT 0 CHECK (unallocated_days >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS leave_ledger_allocations (
+  debit_ledger_id INTEGER NOT NULL REFERENCES leave_ledger_allocation_batches(debit_ledger_id) ON DELETE CASCADE,
+  credit_ledger_id INTEGER NOT NULL REFERENCES leave_ledger(id) ON DELETE RESTRICT,
+  days REAL NOT NULL CHECK (days > 0),
+  PRIMARY KEY (debit_ledger_id, credit_ledger_id),
+  CHECK (debit_ledger_id != credit_ledger_id)
+);
+
+-- Preserve the complete attendance row before leave approval overwrites it.
+-- NULL original_row means approval created the attendance row.
+CREATE TABLE IF NOT EXISTS leave_attendance_snapshots (
+  leave_request_id INTEGER NOT NULL REFERENCES leave_requests(id) ON DELETE CASCADE,
+  work_date TEXT NOT NULL,
+  original_row TEXT,
+  applied_row TEXT NOT NULL,
+  PRIMARY KEY (leave_request_id, work_date)
+);
 
 CREATE TABLE IF NOT EXISTS public_holidays (
   id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -630,3 +664,15 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at DESC);
+
+-- Failed sign-in counters are keyed by an account id or one-way identifier hash.
+-- Entries expire with the attempt window and are capped in application code.
+CREATE TABLE IF NOT EXISTS login_throttle (
+  identifier_key TEXT PRIMARY KEY,
+  failures       INTEGER NOT NULL,
+  window_started INTEGER NOT NULL,
+  locked_until   INTEGER,
+  updated_at     INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_login_throttle_updated ON login_throttle(updated_at);

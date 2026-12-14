@@ -14,16 +14,39 @@ export function hashPassword(password: string): string {
   return `scrypt$${salt.toString("hex")}$${hash.toString("hex")}`;
 }
 
-export function verifyPassword(password: string, stored: string): boolean {
-  const [scheme, saltHex, hashHex] = stored.split("$");
-  if (scheme !== "scrypt" || !saltHex || !hashHex) return false;
+export function verifyPassword(
+  password: string,
+  stored: string
+): boolean {
+  const parts = stored.split("$");
+
+  if (parts.length !== 3) return false;
+
+  const [scheme, saltHex, hashHex] = parts;
+
+  if (scheme !== "scrypt") return false;
+
+  if (!/^[a-fA-F0-9]{32}$/.test(saltHex)) {
+    return false;
+  }
+
+  if (!/^[a-fA-F0-9]{128}$/.test(hashHex)) {
+    return false;
+  }
+
+  const salt = Buffer.from(saltHex, "hex");
   const expected = Buffer.from(hashHex, "hex");
-  const actual = crypto.scryptSync(password, Buffer.from(saltHex, "hex"), expected.length);
-  // Constant-time compare so a wrong password can't be found byte by byte.
-  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+
+  const actual = crypto.scryptSync(
+    password,
+    salt,
+    expected.length
+  );
+
+  return crypto.timingSafeEqual(expected, actual);
 }
 
-/** A readable one-time password for a new joiner, e.g. "Avemel-4821". */
+/** A one-time password for a new joiner with 72 random bits of entropy. */
 export function temporaryPassword(): string {
-  return `Avemel-${crypto.randomInt(1000, 9999)}`;
+  return `Avemel-${crypto.randomBytes(12).toString("base64url")}`;
 }

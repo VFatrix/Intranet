@@ -28,13 +28,14 @@ const {
   monthlyAccrualFor, nextExpiry, outstandingAccrualPeriods, runMonthlyAccrual, staleDays,
   validateLeaveRequest,
 } = await import("../src/lib/leave");
-const { defaultHours, initialPassword, setPasswordToIdNumber, signInRoster } = await import("../src/lib/users");
+const { defaultHours, initialPassword, setPassword, signInRoster } = await import("../src/lib/users");
 const {
   conversationsFor, createGroup, deleteMessage, isMember, markRead, messagesAfter, messagesIn,
   sendMessage, startDirect, unreadMessageCount, validateBody,
 } = await import("../src/lib/messages");
 const { subscribe } = await import("../src/lib/live");
 const { landingPath, safeNext, signInPath } = await import("../src/lib/next-path");
+const { passwordChangeRedirect } = await import("../src/lib/password-policy");
 const { formatRestDays, parseRestDays, proRataWorkingDays, restDaysOrDefault, validateRestDays } =
   await import("../src/lib/rest-days");
 const { applyImport, parseCsv, previewImport } = await import("../src/lib/staff-import");
@@ -96,6 +97,7 @@ before(() => {
 });
 
 after(() => {
+  conn.close();
   fs.rmSync(TMP, { recursive: true, force: true });
 });
 
@@ -358,18 +360,18 @@ describe("leave requests", () => {
 
     const id = createLeaveRequest({
       userId: 1, leaveTypeId: 1,
-      startDate: "2026-09-07", endDate: "2026-09-08",
+      startDate: "2099-09-07", endDate: "2099-09-08",
       halfDayStart: false, halfDayEnd: false,
       reason: "Will be withdrawn", handoverNotes: "", contactNumber: "",
     });
     approveLeaveRequest(id, 3, "");
     assert.equal(balanceFor(1, 1)!.balance, before - 2);
 
-    cancelLeaveRequest(id, 1);
+    cancelLeaveRequest(id, 1, "staff");
 
     assert.equal(balanceFor(1, 1)!.balance, before, "the days come back");
     const left = conn
-      .prepare(`SELECT COUNT(*) AS n FROM attendance WHERE user_id = 1 AND work_date IN ('2026-09-07','2026-09-08')`)
+      .prepare(`SELECT COUNT(*) AS n FROM attendance WHERE user_id = 1 AND work_date IN ('2099-09-07','2099-09-08')`)
       .get() as { n: number };
     assert.equal(left.n, 0, "and the register entries are removed");
   });
@@ -1010,35 +1012,32 @@ describe("the take-on form", () => {
   });
 });
 
-describe("sign-in by name with the identity number as password", () => {
-  it("uses the identity number as the initial password when there is one", () => {
+describe("temporary account credentials", () => {
+  it("generates a new temporary password regardless of whether an identity number exists", () => {
     const withId = initialPassword("9001015800081");
-    assert.equal(withId.password, "9001015800081");
-    assert.equal(withId.fromId, true);
+    assert.notEqual(withId.password, "9001015800081");
 
     const spaced = initialPassword("900101 5800 081");
-    assert.equal(spaced.password, "9001015800081", "spaces are stripped so it matches what they type");
+    assert.notEqual(spaced.password, "9001015800081");
+    assert.notEqual(withId.password, spaced.password);
   });
 
-  it("falls back to a temporary password when there is no identity number", () => {
+  it("uses temporary passwords when there is no identity number too", () => {
     const none = initialPassword("");
-    assert.equal(none.fromId, false);
-    assert.ok(none.password.length >= 8);
+    assert.ok(none.password.length >= 20);
   });
 
-  it("refuses to set a password to a blank identity number", () => {
-    // Employee 1 was created without one.
-    assert.equal(setPasswordToIdNumber(3, 1), false);
+  it("keeps existing users on the normal login path", () => {
+    const existing = authenticate("T-001", "test-password");
+    assert.equal(existing?.must_change_password, 0);
+    assert.equal(passwordChangeRedirect(existing!, "/staff"), null);
   });
 
-  it("sets the password to the identity number on record", () => {
-    conn.prepare(`UPDATE users SET id_number = '8505055800085' WHERE id = 1`).run();
-    assert.equal(setPasswordToIdNumber(3, 1), true);
-
-    const hash = (conn.prepare(`SELECT password_hash FROM users WHERE id = 1`).get() as { password_hash: string })
-      .password_hash;
-    assert.equal(verifyPassword("8505055800085", hash), true, "they can sign in with their ID");
-    assert.equal(verifyPassword("test-password", hash), false, "the old password no longer works");
+  it("limits a temporary-password account to the password form", () => {
+    assert.equal(passwordChangeRedirect({ must_change_password: 1 }, "/staff"), "/staff/profile?password=required");
+    assert.equal(passwordChangeRedirect({ must_change_password: 1 }, "/staff/profile"), null);
+    assert.equal(passwordChangeRedirect({ must_change_password: 1 }, "/staff/profile-extra"), "/staff/profile?password=required");
+    assert.equal(passwordChangeRedirect({ must_change_password: 0 }, "/staff"), null);
   });
 
   it("lists only one company's active staff, and only their names", () => {
@@ -1078,23 +1077,27 @@ describe("sign-in by name with the identity number as password", () => {
     assert.ok(!everyone.includes("T-GONE"), "but not anybody who has left");
   });
 
-  it("imports a new person with their identity number as the password", () => {
+  it("imports a new person with a temporary password and forced-change flag", () => {
     const rows = parseCsv(
       "employee_number,first_name,last_name,id_number\nIMP-40,Ida,Number,9203035800089\n",
     );
     const result = applyImport(rows, null);
 
     assert.equal(result.created.length, 1);
-    assert.equal(result.created[0].passwordIsIdNumber, true);
+    assert.equal(result.created[0].mustChangePassword, true);
 
     const hash = (conn.prepare(`SELECT password_hash FROM users WHERE employee_number = 'IMP-40'`).get() as {
       password_hash: string;
     }).password_hash;
-    assert.equal(verifyPassword("9203035800089", hash), true);
+    assert.equal(verifyPassword("9203035800089", hash), false);
+    assert.equal(verifyPassword(result.created[0].password, hash), true);
+    const mustChange = (conn.prepare(`SELECT must_change_password FROM users WHERE employee_number = 'IMP-40'`).get() as {
+      must_change_password: number;
+    }).must_change_password;
+    assert.equal(mustChange, 1);
   });
 
-  it("sets the password when HR verifies a take-on form carrying an identity number", () => {
-    conn
+  it("admin take-on verification issues a temporary password and forces a change", () => {  conn
       .prepare(
         `INSERT INTO users (employee_number, first_name, last_name, email, password_hash, role,
                             division_id, start_date)
@@ -1113,13 +1116,210 @@ describe("sign-in by name with the identity number as password", () => {
       },
       true,
       true,
-    );
-    verifyTakeOn(id, 3, "", { setPasswordToId: true });
+    );// Establish an existing password.
+setPassword(3, id, "original-take-on-password");
+
+// Simulate two existing sessions.
+const expires = new Date(
+  Date.now() + 86_400_000
+).toISOString();
+
+const insertSession = conn.prepare(
+  `INSERT INTO sessions (id, user_id, expires_at)
+   VALUES (?, ?, ?)`
+);
+
+insertSession.run("test-take-on-session-1", id, expires);
+insertSession.run("test-take-on-session-2", id, expires);
+
+// Capture the original database state.
+const readUser = () =>
+  conn.prepare(
+    `SELECT * FROM users WHERE id = ?`
+  ).get(id);
+
+const readSessions = () =>
+  conn.prepare(
+    `SELECT * FROM sessions
+     WHERE user_id = ?
+     ORDER BY id`
+  ).all(id);
+
+const readAudit = () =>
+  conn.prepare(
+    `SELECT COUNT(*) AS count FROM audit_log`
+  ).get();
+
+const originalUser = readUser();
+const originalDetails = detailsFor(id);
+const originalSessions = readSessions();
+const originalAudit = readAudit();
+
+assert.equal(originalSessions.length, 2);
+
+// Deliberately cause the final audit operation to fail.
+conn.exec(`
+  CREATE TEMP TRIGGER test_take_on_rollback
+  BEFORE INSERT ON audit_log
+  WHEN NEW.action = 'PASSWORD_TEMPORARY_SET'
+  BEGIN
+    SELECT RAISE(ABORT, 'Simulated audit failure');
+  END;
+`);
+
+try {
+  assert.throws(
+    () => verifyTakeOn(id, 3, "", {
+      setTemporaryPassword: true,
+    }),
+    /Simulated audit failure/
+  );
+
+  // Every database change must be rolled back.
+  assert.deepEqual(readUser(), originalUser);
+  assert.deepEqual(detailsFor(id), originalDetails);
+  assert.deepEqual(readSessions(), originalSessions);
+  assert.deepEqual(readAudit(), originalAudit);
+
+  assert.ok(
+    authenticate("TK-2", "original-take-on-password")
+  );
+} finally {
+  conn.exec(
+    `DROP TRIGGER IF EXISTS test_take_on_rollback`
+  );
+}
+
+// Retry without the simulated failure.
+const temporary = verifyTakeOn(id, 3, "", {
+  setTemporaryPassword: true,
+});
+
+// Successful verification must revoke existing sessions.
+assert.equal(readSessions().length, 0);
+assert.equal(takeOnStatus(id), "VERIFIED");
+
+// The original password must no longer work.
+assert.equal(
+  authenticate("TK-2", "original-take-on-password"),
+  null
+);
 
     const hash = (conn.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(id) as { password_hash: string })
       .password_hash;
-    assert.equal(verifyPassword("9506065800087", hash), true, "the verified ID is now their password");
+    assert.ok(temporary);
+    assert.notEqual(temporary, "9506065800087");
+    assert.equal(verifyPassword(temporary, hash), true);
+    assert.equal(authenticate("TK-2", temporary)?.must_change_password, 1);
+    setPassword(3, id, "chosen-personal-password");
+    assert.equal(authenticate("TK-2", "chosen-personal-password")?.must_change_password, 0);
   });
+  it("restricts take-on password resets to administrators", () => {
+  const managerId = Number(
+    conn.prepare(
+      `INSERT INTO users (
+        employee_number, first_name, last_name,
+        email, password_hash, role,
+        division_id, start_date
+      )
+      VALUES (
+        'TK-MGR', 'Test', 'Manager',
+        'tk-manager@test.local', 'x', 'MANAGER',
+        1, '2026-01-01'
+      )`
+    ).run().lastInsertRowid
+  );
+
+  const employeeId = Number(
+    conn.prepare(
+      `INSERT INTO users (
+        employee_number, first_name, last_name,
+        email, password_hash, role,
+        division_id, start_date
+      )
+      VALUES (
+        'TK-SEC', 'Security', 'Test',
+        'tk-security@test.local', ?, 'STAFF',
+        1, '2026-01-01'
+      )`
+    ).run(hashPassword("original-test-password")).lastInsertRowid
+  );
+
+  const submission = saveTakeOn(
+    employeeId,
+    {
+      full_names: "Security Test",
+      id_type: "SA_ID",
+      id_number: "9506065800095",
+      date_of_birth: "1995-06-06",
+      cell_number: "1",
+      physical_address: "1",
+      kin_name: "Test",
+      kin_relationship: "Sibling",
+      kin_phone: "1",
+      tax_number: "1",
+      bank_name: "Test Bank",
+      bank_account_number: "123456",
+      bank_branch_code: "1",
+      bank_account_holder: "Security Test",
+    },
+    true,
+    true
+  );
+
+  assert.deepEqual(submission.errors, []);
+  assert.equal(takeOnStatus(employeeId), "SUBMITTED");
+
+  const originalUser = conn.prepare(
+    `SELECT * FROM users WHERE id = ?`
+  ).get(employeeId);
+
+  const originalDetails = detailsFor(employeeId);
+
+  // Managers cannot reset passwords.
+  assert.throws(
+    () => verifyTakeOn(employeeId, managerId, "", {
+      setTemporaryPassword: true,
+    }),
+    /Only administrators may reset employee passwords/
+  );
+
+  // Ordinary staff cannot verify take-on forms.
+  assert.throws(
+    () => verifyTakeOn(employeeId, employeeId, ""),
+    /not authorized to verify take-on forms/
+  );
+
+  // Rejected operations must not modify employee records.
+  assert.deepEqual(
+    conn.prepare(
+      `SELECT * FROM users WHERE id = ?`
+    ).get(employeeId),
+    originalUser
+  );
+
+  assert.deepEqual(
+    detailsFor(employeeId),
+    originalDetails
+  );
+
+  assert.equal(takeOnStatus(employeeId), "SUBMITTED");
+
+  // Managers can still perform normal verification.
+  const temporary = verifyTakeOn(
+    employeeId,
+    managerId,
+    "Checked by manager."
+  );
+
+  assert.equal(temporary, null);
+  assert.equal(takeOnStatus(employeeId), "VERIFIED");
+
+  // The original password must remain valid.
+  assert.ok(
+    authenticate("TK-SEC", "original-test-password")
+  );
+});
 });
 
 describe("messaging", () => {

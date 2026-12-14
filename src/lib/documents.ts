@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { audit, db } from "./db";
 import type { DocumentCategory, StaffDocument, User } from "./types";
+import { documentAccess } from "./document-access";
 
 const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR ?? "data/uploads");
 const MAX_BYTES = 10 * 1024 * 1024;
@@ -146,9 +147,7 @@ export function documentsForLeaveRequest(leaveRequestId: number) {
 
 /** A document is readable by its owner (if visible to staff) or by the back office. */
 export function canRead(doc: StaffDocument, viewer: User): boolean {
-  if (viewer.role === "ADMIN") return true;
-  if (viewer.role === "MANAGER") return true;
-  return doc.user_id === viewer.id && doc.staff_visible === 1;
+  return documentAccess(viewer, doc) === "allowed";
 }
 
 export function readFile(doc: StaffDocument): Buffer {
