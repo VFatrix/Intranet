@@ -120,38 +120,91 @@ function addCredit(days: number, date: string, entryType: "OPENING" | "ACCRUAL" 
   ).run(userId, entryType, days, date);
 }
 
+function runWorker<T>(
+  workerSource: string,
+  workerData: Record<string, unknown>,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(workerSource, { eval: true, workerData });
+    let result: unknown;
+    let receivedResult = false;
+    let workerError: Error | null = null;
+
+    worker.on("message", (message: unknown) => {
+      if (receivedResult) {
+        workerError ??= new Error("Worker sent more than one result");
+        return;
+      }
+      receivedResult = true;
+      result = message;
+    });
+    worker.on("error", (error) => {
+      workerError ??= error;
+    });
+    worker.once("exit", (code) => {
+      if (workerError) {
+        reject(workerError);
+      } else if (code !== 0) {
+        reject(new Error(`Worker exited with code ${code}`));
+      } else if (!receivedResult) {
+        reject(new Error("Worker exited without a result"));
+      } else if (
+        typeof result !== "object" ||
+        result === null ||
+        !("ok" in result)
+      ) {
+        reject(new Error("Worker returned an invalid result"));
+      } else if (result.ok === false) {
+        reject(new Error(String(result.error)));
+      } else if (result.ok === true && "value" in result) {
+        resolve(result.value as T);
+      } else {
+        reject(new Error("Worker returned an invalid result"));
+      }
+    });
+  });
+}
+
 function concurrentCancel(requestId: number, userId: number): Promise<void> {
   const workerSource = `
     const { parentPort, workerData } = require('node:worker_threads');
-    process.geteuid = () => 1000;
-    require(workerData.tsxRegister);
-    process.env.DATABASE_PATH = workerData.databasePath;
-    const { cancelLeaveRequest } = require(workerData.leavePath);
+    let connection;
+    let result;
     try {
+      process.geteuid = () => 1000;
+      require(workerData.tsxRegister);
+      process.env.DATABASE_PATH = workerData.databasePath;
+      const { db } = require(workerData.dbModulePath);
+      connection = db();
+      const { cancelLeaveRequest } = require(workerData.leavePath);
       cancelLeaveRequest(workerData.requestId, workerData.userId, 'staff');
-      parentPort.postMessage(null);
+      result = { ok: true, value: null };
     } catch (error) {
-      parentPort.postMessage(error instanceof Error ? error.message : String(error));
+      result = {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      try {
+        connection?.close();
+      } catch (error) {
+        result = {
+          ok: false,
+          error: "Failed to close worker database: " +
+            (error instanceof Error ? error.message : String(error)),
+        };
+      }
     }
+    parentPort.postMessage(result);
   `;
 
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(workerSource, {
-      eval: true,
-      workerData: {
-        databasePath: process.env.DATABASE_PATH,
-        leavePath: path.resolve("src/lib/leave.ts"),
-        requestId,
-        tsxRegister: require.resolve("tsx/cjs"),
-        userId,
-      },
-    });
-    worker.once("error", reject);
-    worker.once("message", (error: string | null) => {
-      worker.terminate();
-      if (error) reject(new Error(error));
-      else resolve();
-    });
+  return runWorker<void>(workerSource, {
+    databasePath: process.env.DATABASE_PATH,
+    dbModulePath: path.resolve("src/lib/db.ts"),
+    leavePath: path.resolve("src/lib/leave.ts"),
+    requestId,
+    tsxRegister: require.resolve("tsx/cjs"),
+    userId,
   });
 }
 
@@ -162,56 +215,60 @@ function concurrentCreate(
 ): Promise<string | null> {
   const workerSource = `
     const { parentPort, workerData } = require("node:worker_threads");
-    require(workerData.tsxRegister);
-    process.env.DATABASE_PATH = workerData.databasePath;
-
-    const { createLeaveRequest } = require(workerData.leavePath);
-
+    let connection;
+    let result;
     try {
-      createLeaveRequest({
-        userId: workerData.userId,
-        leaveTypeId: 1,
-        startDate: workerData.startDate,
-        endDate: workerData.endDate,
-        halfDayStart: false,
-        halfDayEnd: false,
-        reason: "Concurrent overlap regression test",
-        handoverNotes: "",
-        contactNumber: "",
-      });
-
-      parentPort.postMessage(null);
+      require(workerData.tsxRegister);
+      process.env.DATABASE_PATH = workerData.databasePath;
+      const { db } = require(workerData.dbModulePath);
+      connection = db();
+      const { createLeaveRequest } = require(workerData.leavePath);
+      try {
+        createLeaveRequest({
+          userId: workerData.userId,
+          leaveTypeId: 1,
+          startDate: workerData.startDate,
+          endDate: workerData.endDate,
+          halfDayStart: false,
+          halfDayEnd: false,
+          reason: "Concurrent overlap regression test",
+          handoverNotes: "",
+          contactNumber: "",
+        });
+        result = { ok: true, value: null };
+      } catch (error) {
+        result = {
+          ok: true,
+          value: error instanceof Error ? error.message : String(error),
+        };
+      }
     } catch (error) {
-      parentPort.postMessage(
-        error instanceof Error ? error.message : String(error),
-      );
+      result = {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      try {
+        connection?.close();
+      } catch (error) {
+        result = {
+          ok: false,
+          error: "Failed to close worker database: " +
+            (error instanceof Error ? error.message : String(error)),
+        };
+      }
     }
+    parentPort.postMessage(result);
   `;
 
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(workerSource, {
-      eval: true,
-      workerData: {
-        databasePath: process.env.DATABASE_PATH,
-        leavePath: path.resolve("src/lib/leave.ts"),
-        tsxRegister: require.resolve("tsx/cjs"),
-        userId,
-        startDate,
-        endDate,
-      },
-    });
-
-    worker.once("error", reject);
-
-    worker.once("message", (result: string | null) => {
-      resolve(result);
-    });
-
-    worker.once("exit", (code) => {
-      if (code !== 0) {
-        reject(new Error(`Creation worker exited with code ${code}`));
-      }
-    });
+  return runWorker<string | null>(workerSource, {
+    databasePath: process.env.DATABASE_PATH,
+    dbModulePath: path.resolve("src/lib/db.ts"),
+    leavePath: path.resolve("src/lib/leave.ts"),
+    tsxRegister: require.resolve("tsx/cjs"),
+    userId,
+    startDate,
+    endDate,
   });
 }
 
