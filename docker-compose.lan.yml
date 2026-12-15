@@ -1,18 +1,10 @@
-# Office machine, reachable only on the office network, plain HTTP.
-#
-#   docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d --build
-#
-# Staff open http://<the machine's address> while on the office Wi-Fi or
-# cable. Nothing outside the building can reach it. There is no HTTPS, so:
-#
-#   - session cookies must be allowed over HTTP (set below), and
-#   - identity numbers, bank details and payslips cross the office network
-#     unencrypted. On a network you control that is a considered risk, not a
-#     safe default — prefer docker-compose.tunnel.yml when you can.
-
+# Office-only HTTPS. The address must be assigned to the office server.
+# docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d --build
 services:
-  app:
-    ports:
-      - "80:3000"
+  caddy:
+    profiles: !reset []
+    ports: !override
+      - "${AVEMEL_LAN_IP:?set AVEMEL_LAN_IP to the office server IPv4 address}:443:443"
     environment:
-      ALLOW_INSECURE_COOKIES: "true"
+      AVEMEL_DOMAIN: ${AVEMEL_LAN_IP:?set AVEMEL_LAN_IP to the office server IPv4 address}
+      AVEMEL_TLS_ISSUER: internal

@@ -14,11 +14,35 @@
 # TUNNEL_TOKEN in .env. See DEPLOYMENT-OFFICE.md.
 
 services:
+  app:
+    networks: [tunnel_backend]
+
+  caddy:
+    profiles: !reset []
+    ports: !reset []
+    environment:
+      AVEMEL_DOMAIN: ${AVEMEL_DOMAIN:?set AVEMEL_DOMAIN to the Cloudflare public hostname}
+      AVEMEL_TUNNEL_CONNECTOR_IP: ${AVEMEL_TUNNEL_CONNECTOR_IP:-172.31.245.2}
+    volumes:
+      - ./Caddyfile.tunnel:/etc/caddy/Caddyfile:ro
+    networks: [tunnel_edge, tunnel_backend]
+
   cloudflared:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
     depends_on:
-      - app
+      - caddy
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env — from the Cloudflare tunnel you created}
+    networks:
+      tunnel_edge:
+        ipv4_address: ${AVEMEL_TUNNEL_CONNECTOR_IP:-172.31.245.2}
+
+networks:
+  tunnel_backend:
+    internal: true
+  tunnel_edge:
+    ipam:
+      config:
+        - subnet: ${AVEMEL_TUNNEL_SUBNET:-172.31.245.0/29}

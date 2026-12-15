@@ -4,6 +4,7 @@ import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { authenticate, createSession, destroySession } from "@/lib/auth";
 import { COMPANY_COOKIE, brandFor } from "@/lib/brand";
+import { secureCookies } from "@/lib/cookie-security";
 import { audit } from "@/lib/db";
 import { DEMO_MODE } from "@/lib/demo";
 import { DEMO_PASSWORD } from "@/lib/demo-seed";
@@ -49,6 +50,7 @@ if (
     const jar = await cookies();
     jar.set(COMPANY_COOKIE, brand.code, {
       sameSite: "lax",
+      secure: secureCookies(),
       path: "/",
       maxAge: 60 * 60 * 24 * 365,
     });

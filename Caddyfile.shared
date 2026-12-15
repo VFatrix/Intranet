@@ -1,0 +1,29 @@
+(app_site) {
+	encode zstd gzip
+	# Keep above the app's 10 MB limit so it can show its own error message.
+	request_body {
+		max_size 12MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+	log {
+		output file {$AVEMEL_ACCESS_LOG:/data/access.log} {
+			roll_size 10MB
+			roll_keep 10
+		}
+	}
+}
+
+(app_proxy_headers) {
+	header_up -Forwarded
+	header_up -X-Real-IP
+	header_up -X-Forwarded-Port
+	header_up -CF-Connecting-IP
+	header_up -CF-Connecting-IPv6
+	header_up -True-Client-IP
+}

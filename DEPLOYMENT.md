@@ -94,8 +94,10 @@ docker compose --profile public up -d --build
 certificate on its own within a minute or so, and renews it from then on.
 There is nothing to buy and nothing to remember.
 
-**For the tunnel instead**, put `TUNNEL_TOKEN` in `.env` rather than
-`AVEMEL_DOMAIN`, leave ports 80 and 443 closed, and start it with both files:
+**For the tunnel**, set `TUNNEL_TOKEN` and `AVEMEL_DOMAIN` in `.env`, leave ports
+80 and 443 closed, and configure the Cloudflare service URL as `http://caddy:8080`
+using the [office tunnel instructions](DEPLOYMENT-OFFICE.md#option-a--through-a-cloudflare-tunnel-recommended).
+Start it with both files:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
@@ -213,8 +215,9 @@ state**: one archive from `scripts/backup.sh` holds the database and every
 uploaded document, so restoring it on the new machine *is* the migration.
 There is no database to dump separately and no object store to sync.
 
-1. Build the new machine as far as a running app — Docker, clone, `.env`,
-   `docker compose up -d app`. Not `cloudflared` yet.
+1. Build the new machine as far as a running app — Docker, clone, `.env`, and
+   `docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build caddy`.
+   Start the connector during the cutover below.
 2. Out of hours, on the old machine: `docker compose stop app`, then run
    `scripts/backup.sh` once more so the final archive has no writer.
 3. Copy that archive across and restore it with `scripts/restore.sh`.
@@ -271,16 +274,18 @@ docker compose logs -f caddy
 
 ## A note on HTTPS
 
-Session cookies are marked `secure`, so they are only ever sent back over
-HTTPS. Serving the app over plain HTTP in production therefore leaves nobody
-able to stay signed in — a login page that silently forgets you rather than an
-error, and unpleasant to diagnose.
+Production requires HTTPS and sets `Secure` on session cookies. Remove
+`ALLOW_INSECURE_COOKIES` from older deployment environments. Production rejects
+the opt-out at startup. Use `npm run dev` for localhost HTTP.
 
-`ALLOW_INSECURE_COOKIES=true` lifts that for an internal address on a trusted
-network. Think hard before using it: this app carries identity numbers,
-salaries, medical certificates and bank account numbers, every one of which
-crosses the network in the clear over HTTP. The setup above gives you HTTPS for
-free, so there is rarely a good reason.
+Keep port 3000 private on the Compose network. Public and LAN Caddy deployments
+terminate TLS. Tunnel deployments terminate TLS at Cloudflare and route through
+a private Caddy listener that accepts only the configured connector address.
+Caddy replaces the forwarded host, scheme and client address at the proxy
+boundary. Cookie security uses the server environment independently of request
+headers.
+For an office-only setup, use
+[Caddy with an internal certificate](DEPLOYMENT-OFFICE.md#option-b--office-network-only-over-https).
 
 Clock-in location capture is switched off by default and needs HTTPS too —
 browsers will not hand out a position otherwise. Once the certificate is in

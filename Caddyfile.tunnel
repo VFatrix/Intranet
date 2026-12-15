@@ -1,0 +1,31 @@
+{
+	admin off
+	servers {
+		trusted_proxies static {$AVEMEL_TUNNEL_CONNECTOR_IP}
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
+import Caddyfile.shared
+
+http://{$AVEMEL_DOMAIN}:{$AVEMEL_TUNNEL_PORT:8080} {
+	import app_site
+
+	@cloudflare {
+		remote_ip {$AVEMEL_TUNNEL_CONNECTOR_IP}
+		not client_ip {$AVEMEL_TUNNEL_CONNECTOR_IP}
+		header X-Forwarded-Proto https
+	}
+	handle @cloudflare {
+		reverse_proxy {$AVEMEL_UPSTREAM:app:3000} {
+			import app_proxy_headers
+			# Replace the entire chain with Caddy's parsed Cloudflare visitor IP.
+			header_up X-Forwarded-For {client_ip}
+			header_up X-Forwarded-Host {host}
+			header_up X-Forwarded-Proto https
+		}
+	}
+	handle {
+		respond 403
+	}
+}

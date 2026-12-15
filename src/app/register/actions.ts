@@ -1,5 +1,6 @@
 "use server";
 
+import { isIP } from "node:net";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { currentUser } from "@/lib/auth";
@@ -35,8 +36,8 @@ export async function register(_prev: RegistrationResult, formData: FormData): P
   const wanted = Number(formData.get("divisionId"));
   const division = divisions(true).find((d) => d.id === wanted) ?? null;
 
-  const head = await headers();
-  const address = (head.get("x-forwarded-for") ?? "").split(",")[0].trim() || head.get("x-real-ip") || "";
+  // The deployment proxy supplies one address. Unattributed requests share a limit.
+  const address = (await headers()).get("x-forwarded-for")?.trim() ?? "";
 
   const result = createRegistration({
     firstName: String(formData.get("first_name") ?? ""),
@@ -47,7 +48,7 @@ export async function register(_prev: RegistrationResult, formData: FormData): P
     divisionId: division?.id ?? null,
     declarationAccepted: formData.get("declaration") === "on",
     values,
-    sourceHash: sourceHash(address),
+    sourceHash: sourceHash(isIP(address) ? address : "unknown"),
   });
 
   if (result.errors.length > 0) return result;

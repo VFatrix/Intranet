@@ -68,6 +68,10 @@ npm run build
 npm run leave:accrue   # runs the monthly accrual; put this on a schedule
 ```
 
+After `npm run build`, run `npm run test:security` for the startup, cookie and
+tunnel proxy integration checks. Put Caddy 2 on `PATH` or set `CADDY_BIN` to its
+executable path.
+
 ---
 
 ## How it works
@@ -330,15 +334,12 @@ has opened it and who has not — which matters for a policy notice.
 
 - Passwords use scrypt from the Node standard library with a per-password salt
   and a constant-time comparison.
-- Session cookies are marked `secure` in production, so they only travel over
-  HTTPS. **Serving the app over plain HTTP in production therefore leaves nobody
-  able to stay signed in** — a login page that silently forgets you rather than
-  an error. `ALLOW_INSECURE_COOKIES=true` lifts that for an internal address on
-  a trusted network, and is deliberately awkward: this app carries identity
-  numbers, salaries and bank details, all of which cross the network in the
-  clear over HTTP.
-- Sessions are httpOnly cookies, `secure` in production, expiring after 7 days;
-  changing a password signs the account out everywhere.
+- Production requires HTTPS and rejects the legacy `ALLOW_INSECURE_COOKIES`
+  opt-out. Local development supports `http://localhost:3000`. See
+  [office deployment](DEPLOYMENT-OFFICE.md#option-b--office-network-only-over-https)
+  for LAN HTTPS.
+- Session cookies are `HttpOnly`, `Secure` in production, and expire after
+  seven days. Changing a password signs the account out everywhere.
 - Sign-in accepts an email address **or an employee number** — much of the
   workforce is paid weekly and has no company mailbox, so the number on their
   payslip is the identifier they actually know. Accounts without a mailbox get
@@ -386,7 +387,7 @@ SQLite file beside it. That means one server with a disk that persists, which
 rules out Vercel and anything else serverless — their filesystems are wiped
 between requests, so the database and every uploaded payslip would vanish.
 
-`docker compose up -d` brings up the app and Caddy, which obtains and renews an
+`docker compose --profile public up -d` brings up the app and Caddy, which obtains and renews an
 HTTPS certificate on its own. [DEPLOYMENT.md](DEPLOYMENT.md) has the detail,
 including the backup and restore scripts, both of which have been exercised end
 to end.

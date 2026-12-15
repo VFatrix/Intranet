@@ -141,9 +141,9 @@ virtualisation host.
 6. **Install Ubuntu** with OpenSSH server selected, give it a static address
    or a DHCP reservation, then install Docker in it with the command above.
 
-Nothing is needed on the Windows firewall: the tunnel dials outward from the
-VM. Do not install Docker on the Windows host itself, and do not publish any
-port from the VM.
+Run Docker inside the VM. With the tunnel, the VM only needs outbound
+connectivity. For office-only HTTPS, allow TCP 443 on the VM from the office
+subnet as described in Option B.
 
 A Hyper-V checkpoint is not a backup — it captures the disk mid-write. Use
 `scripts/backup.sh` (below) for the database, and take a checkpoint only
@@ -155,8 +155,9 @@ before an upgrade.
 
 Staff use a real address, `https://intranet-avemel.com`, from the office, a
 depot, a truck or home. The machine dials *out* to Cloudflare, so nothing is
-opened on the office firewall and no static IP is needed. Cloudflare provides
-and renews the HTTPS certificate. The free plan is enough.
+opened on the office firewall and no static office IP is needed. Cloudflare
+provides and renews the HTTPS certificate. The free plan is enough. Use Docker
+Compose 2.24.4 or later.
 
 Once:
 
@@ -175,38 +176,55 @@ Once:
 3. Under the tunnel's **Public hostnames**, add a hostname with the
    **Subdomain** left blank and **Domain** `intranet-avemel.com` — the address
    itself, nothing in front of it — pointing to service **HTTP**, URL
-   **`app:3000`**.
+   **`caddy:8080`**. Update this service URL on existing tunnels before bringing
+   up the new Compose stack. Leave the origin Host header at its default so it
+   matches `AVEMEL_DOMAIN`.
+4. In the Cloudflare zone, enable **SSL/TLS → Edge Certificates → Always Use
+   HTTPS**. Keep Cloudflare's visitor IP header enabled, leave Pseudo IPv4
+   disabled or in **Add Header** mode, and keep Workers that can rewrite client
+   identity headers off this hostname.
 
 Then on the machine, in the project folder:
 
 ```bash
 cp .env.deploy.example .env
-# edit .env: set SESSION_SECRET (see the file) and TUNNEL_TOKEN
+# edit .env: set SESSION_SECRET, TUNNEL_TOKEN and AVEMEL_DOMAIN
 docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
 ```
 
-Within a minute, `https://intranet-avemel.com` works — with a padlock — from
-any phone anywhere.
+Check `https://intranet-avemel.com/api/health` after the containers start and
+confirm HTTP redirects to HTTPS. Compose gives the connector a fixed address
+on a Docker network it shares with Caddy. Caddy accepts HTTPS-originated
+requests from that address, validates Cloudflare's visitor IP, and forwards one
+client address to the app. The backend uses a separate internal network shared
+with Caddy. The stack publishes no origin ports to the host. If the edge
+subnet overlaps another network, set `AVEMEL_TUNNEL_SUBNET` and set
+`AVEMEL_TUNNEL_CONNECTOR_IP` to an unused address in that subnet.
 
-### Option B — office network only, no HTTPS
+### Option B — office network only over HTTPS
 
-Staff use `http://<the machine's address>` — for example `http://192.168.1.50`
-— and only while on the office network. Nobody outside can reach it.
+Reserve a fixed IPv4 address on the office router for the server or VM running
+Docker. Restrict inbound TCP 443 to the intended office subnet with an upstream
+firewall or Docker-aware forwarding rules. Keep router port forwarding disabled.
+This option requires Docker Compose 2.24.4 or later. Caddy publishes HTTPS on
+the specified LAN address and connects to
+the app over the private Compose network.
 
 ```bash
 cp .env.deploy.example .env
-# edit .env: set SESSION_SECRET
+# edit .env: set SESSION_SECRET and AVEMEL_LAN_IP (for example 192.168.1.50)
+# remove ALLOW_INSECURE_COOKIES if migrating from the older HTTP setup
 docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.lan.yml cp caddy:/data/caddy/pki/authorities/local/root.crt ./avemel-office-ca.crt
 ```
 
-Give the machine a fixed address on the office router (a "DHCP reservation"),
-or staff will be chasing a number that changes.
-
-Be clear-eyed about this option. There is no encryption: identity numbers,
-bank details and payslips travel across the office network in the clear, and
-the app is built to refuse that unless told otherwise — the override file tells
-it otherwise. Drivers and depot staff cannot clock in from outside. If either
-of those matters, use Option A.
+Distribute the public CA certificate through IT's trusted device management
+channel and install it as a trusted root on each client. Keep the Caddy data
+volume protected and persistent so certificate renewals use the same CA.
+Staff then visit `https://192.168.1.50`, substituting the configured address.
+Verify that a managed office device trusts the certificate, the server has no
+LAN listener on port 3000, and the intranet is unreachable from other networks.
+Use Option A for staff who need off-site access.
 
 ## Loading the staff
 

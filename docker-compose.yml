@@ -6,7 +6,7 @@
 #   Office machine, staff reach it from anywhere, HTTPS via a Cloudflare tunnel:
 #     docker compose -f docker-compose.yml -f docker-compose.tunnel.yml up -d --build
 #
-#   Office machine, office network only, plain HTTP:
+#   Office machine, office network only, HTTPS from Caddy's internal CA:
 #     docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d --build
 #
 # Set the variables in a .env file beside this one before starting.
@@ -20,6 +20,7 @@ services:
     environment:
       # Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
       SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in .env before starting}
+      ALLOW_INSECURE_COOKIES: ${ALLOW_INSECURE_COOKIES:-}
       DATABASE_PATH: /app/data/avemel.db
       UPLOAD_DIR: /app/data/uploads
       TZ: ${TZ:-Africa/Johannesburg}
@@ -27,14 +28,11 @@ services:
       # The database and every uploaded contract, payslip and ID copy. This
       # volume IS the HR record — it is what the backup script protects.
       - avemel-data:/app/data
-    # Not published to the host here: in public and tunnel modes the only way
-    # in is through Caddy or the tunnel, so the app cannot be reached over
-    # plain HTTP by accident. LAN mode publishes it deliberately.
+    # The backend stays on the Compose network in every deployment mode.
     expose:
       - "3000"
 
-  # A rented server with its own domain: Caddy in front, obtaining and
-  # renewing a certificate on its own. Only started with --profile public.
+  # Public and LAN use Caddy for HTTPS. Tunnel mode uses it as a private proxy.
   caddy:
     profiles: ["public"]
     image: caddy:2-alpine
@@ -45,10 +43,11 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      # Required in this mode; Caddy refuses to start without a site address.
+      # The public profile uses this hostname. The LAN override supplies its IP.
       AVEMEL_DOMAIN: ${AVEMEL_DOMAIN:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile.shared:/etc/caddy/Caddyfile.shared:ro
       - caddy-data:/data
       - caddy-config:/config
 

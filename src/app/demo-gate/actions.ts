@@ -6,6 +6,7 @@ import { safeNext } from "@/lib/next-path";
 import { GATE_COOKIE } from "@/middleware";
 import { DEMO_MODE } from "@/lib/demo";
 import { acceptsDemoPasscode, demoGateToken } from "@/lib/demo-gate";
+import { secureCookies } from "@/lib/cookie-security";
 
 /**
  * Checks the shared passcode for the demonstration copy and, if it is right,
@@ -24,7 +25,7 @@ export async function unlock(_prev: { error?: string }, formData: FormData) {
   jar.set(GATE_COOKIE, await demoGateToken(expected), {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production" && process.env.ALLOW_INSECURE_COOKIES !== "true",
+    secure: secureCookies(),
     path: "/",
     maxAge: 60 * 60 * 24 * 7,
   });

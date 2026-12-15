@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { secureCookies } from "./cookie-security";
 import { db } from "./db";
 import { verifyPassword } from "./passwords";
 import { PATH_HEADER, signInPath } from "./next-path";
@@ -16,26 +17,12 @@ function hashSessionToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-/**
- * A `secure` cookie is only ever sent back over HTTPS, so serving the app on a
- * plain HTTP address in production would leave nobody able to sign in — with
- * no error to explain why, just a login page that forgets you every time.
- *
- * The default stays secure. ALLOW_INSECURE_COOKIES exists for an internal
- * HTTP-only address on a trusted network, and is deliberately awkward to set
- * by accident: this app carries identity numbers, salaries and bank details,
- * and over plain HTTP every one of them crosses the network in the clear.
- */
-function useSecureCookie(): boolean {
-  if (process.env.ALLOW_INSECURE_COOKIES === "true") return false;
-  return process.env.NODE_ENV === "production";
-}
-
 // --------------------------------------------------------------------------
 // Sessions
 // --------------------------------------------------------------------------
 
 export async function createSession(userId: number): Promise<void> {
+  const secure = secureCookies();
   const id = crypto.randomBytes(32).toString("hex");
   const expires = new Date(Date.now() + SESSION_DAYS * 86_400_000);
   const now = new Date().toISOString();
@@ -67,7 +54,7 @@ export async function createSession(userId: number): Promise<void> {
   jar.set(COOKIE, id, {
     httpOnly: true,
     sameSite: "lax",
-    secure: useSecureCookie(),
+    secure,
     path: "/",
     expires,
   });

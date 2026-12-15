@@ -14,6 +14,7 @@
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.mts",
+    "test:security": "node --test tests/security.integration.mts",
     "db:bootstrap": "tsx scripts/bootstrap.ts",
     "db:seed": "tsx scripts/seed.ts",
     "db:reset": "rm -f data/avemel.db data/avemel.db-wal data/avemel.db-shm && tsx scripts/seed.ts",

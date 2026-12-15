@@ -2,31 +2,16 @@
 # own, provided the domain's DNS points at this server and ports 80 and 443
 # are reachable. Nothing else is needed to get HTTPS.
 
-{$AVEMEL_DOMAIN} {
-	encode zstd gzip
+import Caddyfile.shared
 
-	# Uploaded documents can be several megabytes. Keep this above the 10 MB
-	# the app itself accepts, so an oversized file is refused by the app with
-	# a message rather than by the proxy with a bare 413.
-	request_body {
-		max_size 12MB
+https://{$AVEMEL_DOMAIN} {
+	tls {
+		issuer {$AVEMEL_TLS_ISSUER:acme}
 	}
 
-	header {
-		# The app is only ever served over HTTPS, so tell browsers to insist.
-		Strict-Transport-Security "max-age=31536000; includeSubDomains"
-		X-Content-Type-Options "nosniff"
-		X-Frame-Options "DENY"
-		Referrer-Policy "same-origin"
-		-Server
-	}
-
-	reverse_proxy app:3000
-
-	log {
-		output file /data/access.log {
-			roll_size 10MB
-			roll_keep 10
-		}
+	import app_site
+	# Without trusted proxies, Caddy derives the address and scheme from the connection.
+	reverse_proxy {$AVEMEL_UPSTREAM:app:3000} {
+		import app_proxy_headers
 	}
 }
