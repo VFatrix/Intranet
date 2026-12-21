@@ -2,8 +2,11 @@
 
 import { revalidatePath } from "next/cache";
 import { requireManager } from "@/lib/auth";
-import { setAttendance } from "@/lib/attendance";
+import { isAttendanceStatus, setAttendance } from "@/lib/attendance";
+import { isCalendarDate } from "@/lib/date-utils";
 import type { AttendanceStatus } from "@/lib/types";
+import { runBulkAbsenceAction } from "./bulk-absence-state";
+import type { BulkAbsenceActionState } from "./bulk-absence-feedback";
 
 const STATUSES: AttendanceStatus[] = ["PRESENT", "REMOTE", "LEAVE", "SICK", "ABSENT", "PUBLIC_HOLIDAY"];
 
@@ -11,37 +14,49 @@ const STATUSES: AttendanceStatus[] = ["PRESENT", "REMOTE", "LEAVE", "SICK", "ABS
 export async function overrideAttendance(formData: FormData) {
   const admin = await requireManager();
 
-  const userId = Number(formData.get("userId"));
-  const workDate = String(formData.get("workDate") ?? "");
-  const status = String(formData.get("status") ?? "") as AttendanceStatus;
+  const rawUserId = formData.get("userId");
+  const rawWorkDate = formData.get("workDate");
+  const rawStatus = formData.get("status");
+  const rawClockIn = formData.get("clockIn");
+  const rawClockOut = formData.get("clockOut");
+  const rawNotes = formData.get("notes");
+  if ([rawUserId, rawWorkDate, rawStatus, rawClockIn, rawClockOut, rawNotes].some((value) => value !== null && typeof value !== "string")) return;
 
-  if (!userId || !workDate || !STATUSES.includes(status)) return;
+  const userId = Number(rawUserId);
+  const workDate = typeof rawWorkDate === "string" ? rawWorkDate : "";
+  const status = rawStatus;
+
+  if (!Number.isSafeInteger(userId) || userId <= 0 || !isCalendarDate(workDate) ||
+      !isAttendanceStatus(status) || !STATUSES.includes(status)) return;
+
+  const clockIn = typeof rawClockIn === "string" ? rawClockIn : "";
+  const clockOut = typeof rawClockOut === "string" ? rawClockOut : "";
+  const notes = typeof rawNotes === "string" ? rawNotes : "";
+  if ((clockIn !== "" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(clockIn)) ||
+      (clockOut !== "" && !/^([01]\d|2[0-3]):[0-5]\d$/.test(clockOut))) return;
 
   setAttendance(
     admin.id,
     userId,
     workDate,
     status,
-    String(formData.get("clockIn") ?? "") || null,
-    String(formData.get("clockOut") ?? "") || null,
-    String(formData.get("notes") ?? ""),
+    clockIn || null,
+    clockOut || null,
+    notes,
   );
 
   revalidatePath("/admin/attendance");
 }
 
 /** Mark everyone who has not clocked in — the end-of-day tidy-up. */
-export async function markRemainingAbsent(formData: FormData) {
+export async function markRemainingAbsent(
+  previousState: BulkAbsenceActionState,
+  formData: FormData,
+): Promise<BulkAbsenceActionState> {
   const admin = await requireManager();
-  const workDate = String(formData.get("workDate") ?? "");
-  const ids = String(formData.get("userIds") ?? "")
-    .split(",")
-    .map(Number)
-    .filter(Boolean);
-
-  for (const id of ids) {
-    setAttendance(admin.id, id, workDate, "ABSENT", null, null, "Marked absent on the daily register");
+  const result = await runBulkAbsenceAction(admin.id, previousState, formData);
+  if (result.kind === "complete") {
+    revalidatePath("/admin/attendance");
   }
-
-  revalidatePath("/admin/attendance");
+  return result;
 }

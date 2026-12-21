@@ -1,5 +1,5 @@
 import { audit, db } from "./db";
-import { addDays, countExpectedDays, isWorkingDay, today, toISO, toWorkWeek, workingDayContext } from "./dates";
+import { addDays, businessDateTime, businessToday, countExpectedDays, isCalendarDate, isWorkingDay, toWorkWeek, workingDayContext } from "./dates";
 import { checkFence, type Fix } from "./geo";
 import { locationTrackingEnabled } from "./settings";
 import type { AttendanceRow, AttendanceStatus } from "./types";
@@ -41,15 +41,10 @@ export function attendanceForUser(userId: number, from: string, to: string): Att
     .all(userId, from, to) as AttendanceView[];
 }
 
-export function todayFor(userId: number): AttendanceView | undefined {
-  return db().prepare(`${VIEW_SQL} WHERE a.user_id = ? AND a.work_date = ?`).get(userId, today()) as
+export function todayFor(userId: number, now: Date = new Date()): AttendanceView | undefined {
+  return db().prepare(`${VIEW_SQL} WHERE a.user_id = ? AND a.work_date = ?`).get(userId, businessToday(now)) as
     | AttendanceView
     | undefined;
-}
-
-function nowTime(): string {
-  const d = new Date();
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
 function hoursBetween(start: string, end: string): number {
@@ -67,6 +62,17 @@ export interface ClockResult {
   locationName?: string | null;
 }
 
+export const SELF_SERVICE_ATTENDANCE_STATUSES = ["PRESENT", "REMOTE", "ABSENT"] as const;
+export type SelfServiceAttendanceStatus = (typeof SELF_SERVICE_ATTENDANCE_STATUSES)[number];
+
+export function isSelfServiceAttendanceStatus(value: unknown): value is SelfServiceAttendanceStatus {
+  return typeof value === "string" && (SELF_SERVICE_ATTENDANCE_STATUSES as readonly string[]).includes(value);
+}
+
+export function isSelfServiceAttendanceAction(value: unknown): value is "clock-in" | "clock-out" | null {
+  return value === null || value === "clock-in" || value === "clock-out";
+}
+
 /**
  * Employee marks themselves present for today, with the position their device
  * reported. Off-site clock-ins are accepted and flagged rather than refused —
@@ -74,41 +80,47 @@ export interface ClockResult {
  */
 export function clockIn(
   userId: number,
-  status: Extract<AttendanceStatus, "PRESENT" | "REMOTE" | "ABSENT" | "SICK">,
+  status: SelfServiceAttendanceStatus,
   fix: Fix | null,
   notes: string,
+  now: Date = new Date(),
 ): ClockResult {
-  const date = today();
-  const existing = db()
-    .prepare(`SELECT * FROM attendance WHERE user_id = ? AND work_date = ?`)
-    .get(userId, date) as AttendanceRow | undefined;
+  const conn = db();
+  return conn.transaction((): ClockResult => {
+    if (!Number.isSafeInteger(userId) || userId <= 0 || !isSelfServiceAttendanceStatus(status)) {
+      return { ok: false, message: "That attendance status is not available for self-service." };
+    }
 
-  if (existing && existing.clock_in) {
-    return { ok: false, message: `You already clocked in today at ${existing.clock_in}.` };
-  }
-  if (existing && (existing.status === "LEAVE" || existing.status === "SICK") && existing.marked_by) {
-    return { ok: false, message: "You are booked on approved leave today, so there is nothing to mark." };
-  }
+    const { date, time: businessClockTime } = businessDateTime(now);
+    const existing = conn
+      .prepare(`SELECT * FROM attendance WHERE user_id = ? AND work_date = ?`)
+      .get(userId, date) as (AttendanceRow & { source: string }) | undefined;
 
-  // With location tracking off, nothing is captured and nothing is flagged —
-  // the register is simply who marked themselves present.
-  const trackLocation = locationTrackingEnabled();
-  const position = trackLocation ? fix : null;
-  const fence = trackLocation ? checkFence(fix) : { location: null, distance: null, inFence: null };
+    if (existing && existing.clock_in) {
+      return { ok: false, message: `You already clocked in today at ${existing.clock_in}.` };
+    }
+    if (existing && (existing.status === "LEAVE" || existing.status === "SICK") && existing.marked_by) {
+      return { ok: false, message: "You are booked on approved leave today, so there is nothing to mark." };
+    }
 
-  // Only on-premises presence is geofenced; remote and absent are location-agnostic.
-  const geoRelevant = trackLocation && status === "PRESENT";
-  const flag =
-    geoRelevant && fence.inFence === false
-      ? `Clocked in ${fence.distance} m from ${fence.location?.name ?? "the nearest site"}`
-      : geoRelevant && fence.inFence === null && fix === null
-        ? "No location supplied by the device"
-        : "";
+    // With location tracking off, nothing is captured and nothing is flagged —
+    // the register is simply who marked themselves present.
+    const trackLocation = locationTrackingEnabled();
+    const position = trackLocation ? fix : null;
+    const fence = trackLocation ? checkFence(fix) : { location: null, distance: null, inFence: null };
 
-  const time = status === "ABSENT" ? null : nowTime();
+    // Only on-premises presence is geofenced; remote and absent are location-agnostic.
+    const geoRelevant = trackLocation && status === "PRESENT";
+    const flag =
+      geoRelevant && fence.inFence === false
+        ? `Clocked in ${fence.distance} m from ${fence.location?.name ?? "the nearest site"}`
+        : geoRelevant && fence.inFence === null && fix === null
+          ? "No location supplied by the device"
+          : "";
 
-  db()
-    .prepare(
+    const time = status === "ABSENT" ? null : businessClockTime;
+
+    conn.prepare(
       `INSERT INTO attendance
          (user_id, work_date, status, clock_in, notes, source,
           clock_in_lat, clock_in_lng, clock_in_accuracy, clock_in_location_id,
@@ -127,8 +139,7 @@ export function clockIn(
          clock_in_in_fence = excluded.clock_in_in_fence,
          location_flag_note = excluded.location_flag_note,
          updated_at = datetime('now')`,
-    )
-    .run(
+    ).run(
       userId, date, status, time, notes.trim(),
       position?.latitude ?? null, position?.longitude ?? null, position?.accuracy ?? null,
       geoRelevant ? (fence.location?.id ?? null) : null,
@@ -137,52 +148,57 @@ export function clockIn(
       flag, userId,
     );
 
-  audit(userId, "ATTENDANCE_MARKED", "attendance", date, `${status}${flag ? ` — ${flag}` : ""}`);
+    audit(userId, "ATTENDANCE_MARKED", "attendance", date, `${status}${flag ? ` — ${flag}` : ""}`);
 
-  if (status === "ABSENT") return { ok: true, message: "Recorded as absent for today." };
+    if (status === "ABSENT") return { ok: true, message: "Recorded as absent for today." };
 
-  return {
-    ok: true,
-    message: flag
-      ? `Clocked in at ${time}. ${flag} — this has been flagged for HR.`
-      : `Clocked in at ${time}${fence.location ? ` at ${fence.location.name}` : ""}.`,
-    offSite: fence.inFence === false,
-    distance: fence.distance,
-    locationName: fence.location?.name ?? null,
-  };
+    return {
+      ok: true,
+      message: flag
+        ? `Clocked in at ${time}. ${flag} — this has been flagged for HR.`
+        : `Clocked in at ${time}${fence.location ? ` at ${fence.location.name}` : ""}.`,
+      offSite: fence.inFence === false,
+      distance: fence.distance,
+      locationName: fence.location?.name ?? null,
+    };
+  }).immediate();
 }
 
-export function clockOut(userId: number, fix: Fix | null): ClockResult {
-  const date = today();
-  const row = db()
-    .prepare(`SELECT * FROM attendance WHERE user_id = ? AND work_date = ?`)
-    .get(userId, date) as AttendanceRow | undefined;
+export function clockOut(userId: number, fix: Fix | null, now: Date = new Date()): ClockResult {
+  const conn = db();
+  return conn.transaction((): ClockResult => {
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      return { ok: false, message: "That attendance action is not available." };
+    }
 
-  if (!row || !row.clock_in) return { ok: false, message: "Clock in first." };
-  if (row.clock_out) return { ok: false, message: `You already clocked out at ${row.clock_out}.` };
+    const { date, time } = businessDateTime(now);
+    const row = conn
+      .prepare(`SELECT * FROM attendance WHERE user_id = ? AND work_date = ?`)
+      .get(userId, date) as AttendanceRow | undefined;
 
-  const time = nowTime();
-  const trackLocation = locationTrackingEnabled();
-  const position = trackLocation ? fix : null;
-  const fence = trackLocation ? checkFence(fix) : { location: null, distance: null, inFence: null };
+    if (!row || !row.clock_in) return { ok: false, message: "Clock in first." };
+    if (row.clock_out) return { ok: false, message: `You already clocked out at ${row.clock_out}.` };
 
-  db()
-    .prepare(
+    const trackLocation = locationTrackingEnabled();
+    const position = trackLocation ? fix : null;
+    const fence = trackLocation ? checkFence(fix) : { location: null, distance: null, inFence: null };
+
+    conn.prepare(
       `UPDATE attendance
        SET clock_out = ?, hours_worked = ?, clock_out_lat = ?, clock_out_lng = ?,
            clock_out_accuracy = ?, clock_out_distance = ?, clock_out_in_fence = ?,
            updated_at = datetime('now')
        WHERE id = ?`,
-    )
-    .run(
+    ).run(
       time, Math.max(0, hoursBetween(row.clock_in, time)),
       position?.latitude ?? null, position?.longitude ?? null, position?.accuracy ?? null,
       fence.distance, fence.inFence === null ? null : fence.inFence ? 1 : 0,
       row.id,
     );
 
-  audit(userId, "ATTENDANCE_CLOCK_OUT", "attendance", date, time);
-  return { ok: true, message: `Clocked out at ${time}.` };
+    audit(userId, "ATTENDANCE_CLOCK_OUT", "attendance", date, time);
+    return { ok: true, message: `Clocked out at ${time}.` };
+  }).immediate();
 }
 
 /** Admin override — corrects the register and keeps who changed it. */
@@ -195,20 +211,73 @@ export function setAttendance(
   clockOutTime: string | null,
   notes: string,
 ): void {
-  const hours = clockInTime && clockOutTime ? Math.max(0, hoursBetween(clockInTime, clockOutTime)) : 0;
+  const conn = db();
+  conn.transaction(() => {
+    if (!Number.isSafeInteger(adminId) || adminId <= 0 || !Number.isSafeInteger(userId) || userId <= 0 ||
+        !isCalendarDate(workDate) || !isAttendanceStatus(status) ||
+        (clockInTime !== null && (typeof clockInTime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(clockInTime))) ||
+        (clockOutTime !== null && (typeof clockOutTime !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(clockOutTime))) ||
+        typeof notes !== "string") {
+      throw new Error("Invalid attendance correction.");
+    }
+    const hours = clockInTime && clockOutTime ? Math.max(0, hoursBetween(clockInTime, clockOutTime)) : 0;
 
-  db()
-    .prepare(
+    conn.prepare(
       `INSERT INTO attendance (user_id, work_date, status, clock_in, clock_out, hours_worked, notes, source, marked_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'ADMIN', ?)
        ON CONFLICT (user_id, work_date) DO UPDATE SET
          status = excluded.status, clock_in = excluded.clock_in, clock_out = excluded.clock_out,
          hours_worked = excluded.hours_worked, notes = excluded.notes,
          source = 'ADMIN', marked_by = excluded.marked_by, updated_at = datetime('now')`,
-    )
-    .run(userId, workDate, status, clockInTime, clockOutTime, hours, notes, adminId);
+    ).run(userId, workDate, status, clockInTime, clockOutTime, hours, notes, adminId);
 
-  audit(adminId, "ATTENDANCE_OVERRIDE", "attendance", `${userId}:${workDate}`, status);
+    audit(adminId, "ATTENDANCE_OVERRIDE", "attendance", `${userId}:${workDate}`, status);
+  }).immediate();
+}
+
+export function isAttendanceStatus(value: unknown): value is AttendanceStatus {
+  return typeof value === "string" &&
+    (["PRESENT", "REMOTE", "LEAVE", "SICK", "ABSENT", "PUBLIC_HOLIDAY"] as string[]).includes(value);
+}
+
+export interface BulkAbsenceResult {
+  updated: number;
+  skipped: number;
+}
+
+/** Mark only still-eligible staff, rechecking the register while holding a write lock. */
+export function markRemainingAbsent(adminId: number, workDate: string, userIds: number[]): BulkAbsenceResult {
+  if (!Number.isSafeInteger(adminId) || adminId <= 0 || !isCalendarDate(workDate) ||
+      !Array.isArray(userIds) || userIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new Error("Invalid bulk attendance submission.");
+  }
+
+  const ids = [...new Set(userIds)];
+  const conn = db();
+  const mark = conn.transaction(() => {
+    const eligible = new Set(unmarkedStaff(workDate).map((person) => person.id));
+    const insert = conn.prepare(
+      `INSERT INTO attendance (user_id, work_date, status, clock_in, clock_out, hours_worked, notes, source, marked_by)
+       SELECT u.id, ?, 'ABSENT', NULL, NULL, 0, 'Marked absent on the daily register', 'ADMIN', ?
+       FROM users u
+       WHERE u.id = ? AND u.status != 'TERMINATED' AND u.start_date <= ?
+         AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.user_id = u.id AND a.work_date = ?)
+         AND NOT EXISTS (
+           SELECT 1 FROM leave_requests l
+           WHERE l.user_id = u.id AND l.status = 'APPROVED' AND l.start_date <= ? AND l.end_date >= ?
+         )
+       ON CONFLICT (user_id, work_date) DO NOTHING`,
+    );
+    let updated = 0;
+    for (const id of ids) {
+      if (!eligible.has(id)) continue;
+      updated += insert.run(workDate, adminId, id, workDate, workDate, workDate, workDate).changes;
+    }
+    if (updated) audit(adminId, "ATTENDANCE_BULK_ABSENT", "attendance", workDate, `${updated} marked absent`);
+    return { updated, skipped: ids.length - updated };
+  }).immediate();
+
+  return mark;
 }
 
 export interface DailySummary {
@@ -274,8 +343,8 @@ export function unmarkedStaff(workDate: string) {
 }
 
 /** Rolling attendance stats for one employee, used on their profile. */
-export function attendanceStats(userId: number, days = 30) {
-  const to = today();
+export function attendanceStats(userId: number, days = 30, now: Date = new Date()) {
+  const to = businessToday(now);
   const from = addDays(to, -days);
   const rows = attendanceForUser(userId, from, to);
 
@@ -314,7 +383,7 @@ export function attendanceStats(userId: number, days = 30) {
   };
 }
 
-export function currentMonthRange(): { from: string; to: string } {
-  const d = new Date();
-  return { from: toISO(new Date(d.getFullYear(), d.getMonth(), 1)), to: today() };
+export function currentMonthRange(now: Date = new Date()): { from: string; to: string } {
+  const to = businessToday(now);
+  return { from: `${to.slice(0, 7)}-01`, to };
 }

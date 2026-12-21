@@ -30,6 +30,13 @@ export function toISO(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
+/** True only for a real calendar date written as yyyy-mm-dd. */
+export function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 /**
  * Returns the business date in South Africa as yyyy-mm-dd.
  *
@@ -65,6 +72,30 @@ export function businessToday(now: Date = new Date()): string {
   };
 
   return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+/** Johannesburg wall-clock time as HH:mm, independent of the process timezone. */
+export function businessTime(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: BUSINESS_TIME_ZONE,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const hour = parts.find((part) => part.type === "hour")?.value;
+  const minute = parts.find((part) => part.type === "minute")?.value;
+  if (!hour || !minute) throw new Error("Missing clock time in business date.");
+  return `${hour}:${minute}`;
+}
+
+/** Calendar date and clock time derived from one supplied instant. */
+export function businessDateTime(now: Date = new Date()): { date: string; time: string } {
+  return { date: businessToday(now), time: businessTime(now) };
+}
+
+/** Keep a valid selected calendar date; otherwise default to Johannesburg today. */
+export function calendarDateOrBusinessToday(value: unknown, now: Date = new Date()): string {
+  return isCalendarDate(value) ? value : businessToday(now);
 }
 
 /**

@@ -8,7 +8,7 @@ import { completeness, detailsFor, takeOnStatus } from "@/lib/take-on";
 import { unreadMessageCount } from "@/lib/messages";
 import { loans } from "@/lib/loans";
 import { calendarEntries, upcomingCelebrations } from "@/lib/calendar";
-import { formatDate, isWorkingDay, today, addDays } from "@/lib/dates";
+import { addDays, businessToday, formatDate, isWorkingDay, today } from "@/lib/dates";
 import { locationTrackingEnabled } from "@/lib/settings";
 import { ClockCard } from "@/components/clock-card";
 import { Alert, Badge, Card, EmptyState, Money, StatTile } from "@/components/ui";
@@ -18,15 +18,18 @@ export const dynamic = "force-dynamic";
 
 export default async function StaffHome() {
   const user = await requireUser();
-  const attendance = todayFor(user.id);
-  const stats = attendanceStats(user.id, 30);
+  const now = new Date();
+  const attendanceDate = businessToday(now);
+  const calendarDate = today();
+  const attendance = todayFor(user.id, now);
+  const stats = attendanceStats(user.id, 30, now);
   const balances = balancesFor(user.id).filter((b) => b.balance !== 0 || b.entitlement > 0);
   const myLeave = leaveRequests({ userId: user.id }).slice(0, 4);
   const toSign = pendingAcknowledgements(user.id);
   const news = announcements(user.id).slice(0, 3);
   const myLoans = loans({ userId: user.id }).filter((l) => l.status === "ACTIVE" || l.status === "PENDING");
   const celebrations = upcomingCelebrations(21);
-  const upcomingEvents = calendarEntries(today(), addDays(today(), 21), { includeLeave: false, includeBirthdays: false })
+  const upcomingEvents = calendarEntries(calendarDate, addDays(calendarDate, 21), { includeLeave: false, includeBirthdays: false })
     .filter((e) => e.kind === "EVENT")
     .slice(0, 3);
 
@@ -43,7 +46,7 @@ export default async function StaffHome() {
         <h1 className="text-xl font-bold text-ink-900 sm:text-2xl">
           {greeting()}, {user.first_name}
         </h1>
-        <p className="mt-0.5 text-sm text-ink-500">{formatDate(today())}</p>
+        <p className="mt-0.5 text-sm text-ink-500">{formatDate(attendanceDate)}</p>
       </div>
 
       {unreadMessages > 0 ? (
@@ -115,8 +118,8 @@ export default async function StaffHome() {
           inFence: attendance?.clock_in_in_fence ?? null,
           distance: attendance?.clock_in_distance ?? null,
           onApprovedLeave: attendance?.status === "LEAVE" || (attendance?.status === "SICK" && attendance.source === "SYSTEM"),
-          isWorkingDay: isWorkingDay(today()),
-          dateLabel: formatDate(today()),
+          isWorkingDay: isWorkingDay(attendanceDate),
+          dateLabel: formatDate(attendanceDate),
         }}
       />
 

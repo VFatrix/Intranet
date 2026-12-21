@@ -54,6 +54,9 @@ let cleanupComplete = false;
 const HTTP_TIMEOUT_MS = 10_000;
 const SERVER_START_TIMEOUT_MS = 90_000;
 const SERVER_STOP_TIMEOUT_MS = 10_000;
+const ROUTE_WARMUP_TIMEOUT_MS = 30_000;
+const ROUTE_RETRY_DELAY_MS = 250;
+const GUARDED_ROUTES = ["/staff", "/admin", "/admin/settings", "/admin/staff/new", "/admin/staff/import", "/admin/attendance", "/staff/attendance"];
 
 type SessionJar = { cookie?: string };
 
@@ -223,6 +226,7 @@ function actionForm(html: string, containing: string): FormData {
     const name = input.match(/\bname="([^"]+)"/)?.[1];
     const value = input.match(/\bvalue="([^"]*)"/)?.[1];
     if (name?.startsWith("$ACTION_")) form.append(name, decodeHtml(value ?? ""));
+    if (name === "contextVersion") form.set(name, decodeHtml(value ?? ""));
   }
   const referenceName = [...form.keys()].find((key) => key.startsWith("$ACTION_REF_"));
   const idName = [...form.keys()].find((key) => key.startsWith("$ACTION_ID_"));
@@ -239,6 +243,121 @@ function actionForm(html: string, containing: string): FormData {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { node?: Record<string, unknown> };
   assert.ok(actionId && manifest.node?.[actionId], "rendered form action exists in the active Next manifest");
   return form;
+}
+
+type WarmupResponse = Pick<Response, "status" | "headers" | "arrayBuffer">;
+type WarmupOptions = {
+  routes: string[];
+  fetchRoute: (route: string, signal: AbortSignal) => Promise<WarmupResponse>;
+  deadlineMs?: number;
+  attemptTimeoutMs?: number;
+  retryDelayMs?: number;
+  now?: () => number;
+  sleep?: (milliseconds: number) => Promise<void>;
+  childState?: () => string;
+};
+
+function errorSummary(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  for (let depth = 0; current && depth < 4 && !seen.has(current); depth++) {
+    seen.add(current);
+    if (typeof current !== "object") {
+      parts.push(String(current));
+      break;
+    }
+    const value = current as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown };
+    const name = typeof value.name === "string" ? value.name : "Error";
+    const message = typeof value.message === "string" ? value.message : "";
+    const code = typeof value.code === "string" || typeof value.code === "number" ? String(value.code) : "";
+    parts.push([name, code, message].filter(Boolean).join(": "));
+    current = value.cause;
+  }
+  return sanitizeDiagnostic(parts.join(" <- ")).slice(0, 700) || "unknown error";
+}
+
+function sanitizeDiagnostic(value: string): string {
+  return value
+    .replaceAll(password, "[redacted]")
+    .replaceAll(sessionSecret, "[redacted]")
+    .replaceAll(readinessMarker, "[redacted]")
+    .replaceAll(accounts.admin.email, "[redacted]")
+    .replaceAll(accounts.manager.email, "[redacted]")
+    .replaceAll(accounts.staff.email, "[redacted]")
+    .replace(/(?:avemel_session=)[^;\s]+/gi, "avemel_session=[redacted]")
+    .replace(/[a-f0-9]{64}/gi, "[redacted]");
+}
+
+function isRetryableWarmupError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current = error;
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    if (typeof current !== "object") return false;
+    const value = current as { name?: unknown; code?: unknown; cause?: unknown };
+    if (value.name === "TimeoutError" || value.name === "AbortError" ||
+        ["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(String(value.code))) return true;
+    current = value.cause;
+  }
+  return false;
+}
+
+function expectedGuardedRouteResponse(response: WarmupResponse): boolean {
+  if (response.status < 300 || response.status >= 400) return false;
+  const location = response.headers.get("location");
+  if (!location) return false;
+  try {
+    return new URL(location, "http://127.0.0.1").pathname === "/login";
+  } catch {
+    return false;
+  }
+}
+
+async function warmGuardedRoutes(options: WarmupOptions): Promise<void> {
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+  const overallMs = options.deadlineMs ?? ROUTE_WARMUP_TIMEOUT_MS;
+  const attemptMs = options.attemptTimeoutMs ?? HTTP_TIMEOUT_MS;
+  const retryDelayMs = options.retryDelayMs ?? ROUTE_RETRY_DELAY_MS;
+  for (const route of options.routes) {
+    const startedAt = now();
+    const deadline = startedAt + overallMs;
+    let attempts = 0;
+    let lastError = "no response";
+    let childState = options.childState?.() ?? "running";
+    while (now() < deadline) {
+      childState = options.childState?.() ?? "running";
+      if (!childState.startsWith("running")) {
+        throw new Error(`Next dev warm-up failed: route=${route}; attempts=${attempts}; elapsed=${now() - startedAt}ms; lastError=${lastError}; child=${childState}`);
+      }
+      attempts++;
+      const remaining = deadline - now();
+      try {
+        const response = await options.fetchRoute(route, AbortSignal.timeout(Math.max(1, Math.min(attemptMs, remaining))));
+        await response.arrayBuffer();
+        if (response.status === 404) {
+          lastError = "HTTP 404 (route is still compiling)";
+        } else if (response.status >= 500) {
+          throw new Error(`HTTP ${response.status} from guarded route`);
+        } else if (expectedGuardedRouteResponse(response)) {
+          return;
+        } else {
+          throw new Error(`unexpected HTTP ${response.status}${response.headers.get("location") ? ` location=${response.headers.get("location")}` : ""}`);
+        }
+      } catch (error) {
+        if (!isRetryableWarmupError(error)) {
+          throw new Error(`Next dev warm-up failed: route=${route}; attempts=${attempts}; elapsed=${now() - startedAt}ms; lastError=${errorSummary(error)}; child=${options.childState?.() ?? "running"}`);
+        }
+        lastError = errorSummary(error);
+      }
+      const remainingAfterAttempt = deadline - now();
+      if (remainingAfterAttempt <= 0) break;
+      await sleep(Math.min(retryDelayMs, remainingAfterAttempt));
+    }
+    childState = options.childState?.() ?? "running";
+    throw new Error(`Next dev warm-up deadline exhausted: route=${route}; attempts=${attempts}; elapsed=${now() - startedAt}ms; lastError=${lastError}; child=${childState}`);
+  }
 }
 
 async function loginPage(jar: SessionJar): Promise<{ action: string; form: FormData }> {
@@ -310,6 +429,40 @@ async function actualLogin(email: string, next = "/admin"): Promise<SessionJar> 
   return jar;
 }
 
+function addAttendanceTarget(prefix: string): number {
+  const info = connection.prepare(
+    `INSERT INTO users (employee_number, first_name, last_name, email, password_hash, role, division_id, start_date)
+     VALUES (?, 'Taylor', 'Attendance', ?, ?, 'STAFF', NULL, '2025-01-01')`,
+  ).run(prefix, `${prefix.toLowerCase()}@rbac.test`, hashPassword(password));
+  return Number(info.lastInsertRowid);
+}
+
+function copyFormData(source: FormData): FormData {
+  const copy = new FormData();
+  for (const [key, value] of source.entries()) copy.append(key, value);
+  return copy;
+}
+
+function attendanceSecuritySnapshot(): { attendance: unknown[]; audits: unknown[] } {
+  return {
+    attendance: connection.prepare("SELECT * FROM attendance ORDER BY id").all(),
+    audits: connection.prepare("SELECT * FROM audit_log WHERE action GLOB 'ATTENDANCE_*' ORDER BY id").all(),
+  };
+}
+
+async function attendanceOverrideForm(jar: SessionJar, workDate: string, userId: number): Promise<FormData> {
+  const page = await request(jar, `/admin/attendance?date=${encodeURIComponent(workDate)}`);
+  assert.equal(page.status, 200, "Manager can load the synthetic attendance register");
+  const form = actionForm(await page.text(), 'name="userId"');
+  form.set("userId", String(userId));
+  form.set("workDate", workDate);
+  form.set("status", "PRESENT");
+  form.set("clockIn", "08:00");
+  form.set("clockOut", "16:00");
+  form.set("notes", "Synthetic attendance HTTP security test");
+  return form;
+}
+
 async function waitForServer(): Promise<void> {
   const deadline = Date.now() + SERVER_START_TIMEOUT_MS;
   let lastError: unknown;
@@ -330,7 +483,7 @@ async function waitForServer(): Promise<void> {
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  throw new Error(`Isolated Next server did not become ready: ${String(lastError ?? "timeout")}; ${serverErrors.join(" | ")}`);
+  throw new Error(`Isolated Next server did not become ready: lastError=${lastError ? errorSummary(lastError) : "timeout"}; child=${server ? `${server.exitCode ?? "running"}/${server.signalCode ?? "no-signal"}` : "not-started"}; logs=${serverErrors.join(" | ") || "none"}`);
 }
 
 function isFixtureReady(status: number, body: string, expectedMarker: string): boolean {
@@ -345,6 +498,71 @@ it("does not accept an unrelated listener as the launched fixture", () => {
   assert.equal(isFixtureReady(200, '{"message":"unrelated listener"}', readinessMarker), false);
   assert.equal(isFixtureReady(404, "not found", readinessMarker), false);
   assert.equal(isFixtureReady(200, JSON.stringify({ marker: readinessMarker }), readinessMarker), true);
+});
+
+function warmupResponse(status: number, location?: string): WarmupResponse {
+  const headers = new Headers(location ? { location } : undefined);
+  return { status, headers, arrayBuffer: async () => new ArrayBuffer(0) };
+}
+
+describe("guarded route warm-up retry policy", { concurrency: false }, () => {
+  it("retries an attempt timeout and accepts the guarded login redirect", async () => {
+    let attempts = 0;
+    await warmGuardedRoutes({ routes: ["/staff"], deadlineMs: 100, attemptTimeoutMs: 20, retryDelayMs: 0,
+      fetchRoute: async () => {
+        if (++attempts === 1) throw Object.assign(new Error("aborted"), { name: "TimeoutError" });
+        return warmupResponse(307, "/login?next=%2Fstaff");
+      } });
+    assert.equal(attempts, 2);
+  });
+
+  it("retries a transient socket failure and a compiling 404", async () => {
+    let attempts = 0;
+    await warmGuardedRoutes({ routes: ["/admin"], deadlineMs: 100, retryDelayMs: 0,
+      fetchRoute: async () => {
+        attempts++;
+        if (attempts === 1) throw Object.assign(new Error("socket closed"), { code: "ECONNRESET" });
+        if (attempts === 2) return warmupResponse(404);
+        return warmupResponse(307, "/login?next=%2Fadmin");
+      } });
+    assert.equal(attempts, 3);
+  });
+
+  it("fails with route diagnostics when the overall deadline expires", async () => {
+    let now = 1_000;
+    let attempts = 0;
+    await assert.rejects(warmGuardedRoutes({ routes: ["/staff"], deadlineMs: 10, retryDelayMs: 0,
+      now: () => now,
+      fetchRoute: async () => { attempts++; now += 11; throw Object.assign(new Error("late"), { name: "TimeoutError" }); } }),
+    /deadline exhausted: route=\/staff; attempts=1; elapsed=11ms; lastError=TimeoutError/);
+    assert.equal(attempts, 1);
+  });
+
+  it("rejects 5xx and unexpected responses without retrying", async () => {
+    for (const [status, location, expected] of [[503, undefined, "HTTP 503"], [302, "/admin", "unexpected HTTP 302"], [200, undefined, "unexpected HTTP 200"]] as const) {
+      let attempts = 0;
+      await assert.rejects(warmGuardedRoutes({ routes: ["/admin/attendance"], deadlineMs: 100,
+        fetchRoute: async () => { attempts++; return warmupResponse(status, location); } }), expected);
+      assert.equal(attempts, 1);
+    }
+  });
+
+  it("fails immediately when the child exits before a route is ready", async () => {
+    await assert.rejects(warmGuardedRoutes({ routes: ["/staff"], childState: () => "exited:1",
+      fetchRoute: async () => warmupResponse(200) }), /route=\/staff; attempts=0;.*child=exited:1/);
+  });
+
+  it("includes EADDRINUSE in bounded child failure diagnostics", async () => {
+    const error = Object.assign(new Error("listen EADDRINUSE: address already in use"), { code: "EADDRINUSE" });
+    const summary = errorSummary(error);
+    await assert.rejects(warmGuardedRoutes({ routes: ["/staff"], childState: () => `spawn-error:${summary}`,
+      fetchRoute: async () => warmupResponse(307, "/login") }), /EADDRINUSE/);
+  });
+
+  it("includes attendance register and staff attendance routes", () => {
+    assert.ok(GUARDED_ROUTES.includes("/admin/attendance"));
+    assert.ok(GUARDED_ROUTES.includes("/staff/attendance"));
+  });
 });
 
 async function stopServer(): Promise<void> {
@@ -421,38 +639,32 @@ before(async () => {
     server = spawn(process.execPath, [nextBin, "dev", "--hostname", "127.0.0.1", "--port", String(port)], {
       cwd: fixtureDir,
       env: fixtureEnvironment(),
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       detached: process.platform !== "win32",
     });
     server.once("error", (error) => { serverSpawnError = error; });
-    server.stderr?.setEncoding("utf8");
-    server.stderr?.on("data", (chunk: string) => {
-      const lines = chunk.split(/\r?\n/).filter((line) => /error|exception|failed/i.test(line));
-      serverErrors.push(...lines.map((line) => line
-        .replaceAll(password, "[redacted]")
-        .replaceAll(accounts.admin.email, "[redacted]")
-        .replaceAll(accounts.manager.email, "[redacted]")
-        .replace(/[a-f0-9]{64}/gi, "[redacted]")));
-      serverErrors = serverErrors.slice(-12);
+    for (const [streamName, stream] of [["stdout", server.stdout], ["stderr", server.stderr]] as const) {
+      stream?.setEncoding("utf8");
+      stream?.on("data", (chunk: string) => {
+        const lines = chunk.split(/\r?\n/).filter((line) => line.trim());
+        serverErrors.push(...lines.map((line) => `${streamName}: ${sanitizeDiagnostic(line).slice(0, 500)}`));
+        serverErrors = serverErrors.slice(-20);
+      });
+    }
+    server.once("exit", (code, signal) => {
+      serverErrors.push(`child exit: code=${code ?? "null"}; signal=${signal ?? "none"}`);
+      serverErrors = serverErrors.slice(-20);
     });
     await waitForServer();
-    // Next dev may answer its first request for a route with a transient 404
-    // while compiling that route. Warm the guarded pages before asserting RBAC.
-    for (const route of ["/staff", "/admin", "/admin/settings", "/admin/staff/new", "/admin/staff/import"]) {
-      const routeDeadline = Date.now() + 30_000;
-      let response: Response | undefined;
-      while (Date.now() < routeDeadline) {
-        response = await fetch(new URL(route, baseUrl), {
-          redirect: "manual",
-          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-        });
-        await response.arrayBuffer();
-        if (response.status !== 404) break;
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-      assert.ok(response && response.status !== 404, `Next dev route ${route} should finish compiling`);
-    }
+    await warmGuardedRoutes({
+      routes: GUARDED_ROUTES,
+      fetchRoute: (route, signal) => fetch(new URL(route, baseUrl), { redirect: "manual", signal }),
+      childState: () => {
+        const state = serverSpawnError ? `spawn-error:${errorSummary(serverSpawnError)}` : serverHasExited(server!) ? `exited:${server!.exitCode ?? server!.signalCode}` : "running";
+        return `${state}; logs=${serverErrors.join(" | ") || "none"}`.slice(0, 2_000);
+      },
+    });
     const fixtureNext = fs.realpathSync(path.join(fixtureDir, ".next"));
     assert.ok(fixtureNext.startsWith(fs.realpathSync(fixtureDir) + path.sep), "Next output resolves inside the temporary fixture");
     const fixtureManifest = fs.realpathSync(path.join(fixtureDir, ".next", "server", "server-reference-manifest.json"));
@@ -521,6 +733,350 @@ describe("RBAC-01 unauthenticated access to restricted routes", { concurrency: f
       assert.ok(!body.includes(restrictedMarker), "unauthenticated response must not contain protected route content");
     });
   }
+});
+
+describe("attendance bulk result feedback", { concurrency: false }, () => {
+  it("ignores forged result parameters and denies another actor access to the register feedback", async () => {
+    const managerJar = await actualLogin(accounts.manager.email);
+    const forged = await request(managerJar, "/admin/attendance?date=2025-01-01&updated=999&skipped=0");
+    assert.equal(forged.status, 200);
+    assert.ok(!(await forged.text()).includes("Marked 999 absent"));
+
+    const staffJar = await actualLogin(accounts.staff.email);
+    const denied = await request(staffJar, "/admin/attendance?date=2025-01-01&updated=1&skipped=0");
+    assert.ok([303, 307].includes(denied.status));
+    assert.equal(new URL(denied.headers.get("location")!, baseUrl).pathname, "/staff");
+
+    const managerPage = await request(managerJar, "/admin/attendance?date=2025-01-01");
+    const forgedAction = actionForm(await managerPage.text(), "Mark all absent");
+    forgedAction.set("workDate", "2025-01-01");
+    forgedAction.set("userIds", "999999");
+    const before = connection.prepare("SELECT COUNT(*) AS n FROM attendance").get()?.n;
+    const actionResponse = await request(staffJar, "/admin/attendance", { method: "POST", body: forgedAction });
+    assert.ok([303, 307].includes(actionResponse.status));
+    assert.equal(new URL(actionResponse.headers.get("location")!, baseUrl).pathname, "/staff");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM attendance").get()?.n, before,
+      "an unauthorized actor cannot invoke the operation or retrieve its feedback");
+  });
+
+  it("shows committed counts and reports a repeated submission as no change", async () => {
+    const managerJar = await actualLogin(accounts.manager.email);
+    const markedId = addAttendanceTarget("RBAC-ATTENDANCE-MARKED-01");
+    const alreadyMarkedId = addAttendanceTarget("RBAC-ATTENDANCE-SKIPPED-01");
+    connection.prepare(
+      `INSERT INTO attendance (user_id, work_date, status, clock_in, source)
+       VALUES (?, '2025-01-01', 'PRESENT', '08:00', 'ADMIN')`,
+    ).run(alreadyMarkedId);
+
+    const page = await request(managerJar, "/admin/attendance?date=2025-01-01");
+    assert.equal(page.status, 200);
+    const form = actionForm(await page.text(), "Mark all absent");
+    assert.equal(form.get("contextVersion"), "0", "context version is extracted from the server-rendered action form");
+    form.set("workDate", "2025-01-01");
+    form.set("userIds", `${markedId},${alreadyMarkedId}`);
+
+    const registerUrl = "/admin/attendance?date=2025-01-01";
+    const first = await request(managerJar, registerUrl, { method: "POST", body: copyFormData(form) });
+    assert.equal(first.status, 200);
+    const firstBody = await first.text();
+    assert.ok(firstBody.includes("Marked 1 absent. Skipped 1 already marked or no longer eligible."), JSON.stringify({
+      contentType: first.headers.get("content-type"),
+      actionFields: [...form.keys()],
+      markers: ["Marked", "No attendance", "Attendance could", "Not yet marked"].filter((marker) => firstBody.includes(marker)),
+      serverErrors,
+    }));
+    assert.equal(connection.prepare("SELECT status FROM attendance WHERE user_id = ? AND work_date = '2025-01-01'")
+      .get(markedId)?.status, "ABSENT");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE actor_id = ? AND action = 'ATTENDANCE_BULK_ABSENT' AND entity_id = '2025-01-01'")
+      .get(assertSessionIdentity(managerJar, accounts.manager))?.n, 1);
+
+    const repeated = await request(managerJar, registerUrl, { method: "POST", body: copyFormData(form) });
+    assert.equal(repeated.status, 200);
+    const repeatedBody = await repeated.text();
+    assert.ok(repeatedBody.includes("No attendance rows changed. Skipped 2 already marked or no longer eligible."));
+    assert.ok(!repeatedBody.includes("Marked 1 absent."));
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'ATTENDANCE_BULK_ABSENT' AND entity_id = '2025-01-01'")
+      .get()?.n, 1, "no-op repeat creates no mutation audit");
+  });
+
+  it("does not display success when the attendance and audit transaction rolls back", async () => {
+    const managerJar = await actualLogin(accounts.manager.email);
+    const targetId = addAttendanceTarget("RBAC-ATTENDANCE-ROLLBACK-01");
+    const beforeBulkAudits = connection.prepare(
+      "SELECT COUNT(*) AS n FROM audit_log WHERE action = 'ATTENDANCE_BULK_ABSENT'",
+    ).get()?.n;
+    connection.exec(`CREATE TRIGGER fail_attendance_bulk_feedback_audit
+      BEFORE INSERT ON audit_log WHEN NEW.action = 'ATTENDANCE_BULK_ABSENT'
+      BEGIN SELECT RAISE(ABORT, 'synthetic attendance audit failure'); END`);
+
+    try {
+      const page = await request(managerJar, "/admin/attendance?date=2025-01-01");
+      const form = actionForm(await page.text(), "Mark all absent");
+      form.set("workDate", "2025-01-01");
+      form.set("userIds", String(targetId));
+      const response = await request(managerJar, "/admin/attendance?date=2025-01-01", { method: "POST", body: form });
+      assert.equal(response.status, 200);
+      const body = await response.text();
+      assert.ok(body.includes("Attendance could not be updated. No successful result was recorded."), body);
+      assert.ok(!body.includes("Marked 1 absent."));
+      assert.ok(!body.includes("No attendance rows changed."));
+      assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM attendance WHERE user_id = ? AND work_date = '2025-01-01'")
+        .get(targetId)?.n, 0, `attendance insert rolled back with the failed audit insert for ${targetId}`);
+      assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'ATTENDANCE_BULK_ABSENT'")
+        .get()?.n, beforeBulkAudits, "failed operation leaves the audit history unchanged");
+    } finally {
+      connection.exec("DROP TRIGGER IF EXISTS fail_attendance_bulk_feedback_audit");
+    }
+  });
+});
+
+describe("attendance HTTP authorization and server-action validation", { concurrency: false }, () => {
+  it("blocks direct self-service clock-in on approved LEAVE and SICK attendance while allowing eligible clock-in", async () => {
+    const managerId = connection.prepare("SELECT id FROM users WHERE employee_number = ?")
+      .get(accounts.manager.employee)?.id as number;
+    const leaveEmployeeId = addAttendanceTarget("RBAC-ATTENDANCE-APPROVED-LEAVE-01");
+    const sickEmployeeId = addAttendanceTarget("RBAC-ATTENDANCE-APPROVED-SICK-01");
+    const ordinaryEmployeeId = addAttendanceTarget("RBAC-ATTENDANCE-ELIGIBLE-CLOCK-IN-01");
+    const todayParts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Africa/Johannesburg", year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(new Date());
+    const today = `${todayParts.find((part) => part.type === "year")!.value}-${todayParts.find((part) => part.type === "month")!.value}-${todayParts.find((part) => part.type === "day")!.value}`;
+    connection.prepare(`INSERT INTO leave_types (code, name) VALUES ('HTTP-ATTENDANCE-ANNUAL', 'HTTP synthetic annual')` ).run();
+    connection.prepare(`INSERT INTO leave_types (code, name) VALUES ('HTTP-ATTENDANCE-SICK', 'HTTP synthetic sick')` ).run();
+    const leaveTypeIds = connection.prepare(
+      `SELECT code, id FROM leave_types WHERE code IN ('HTTP-ATTENDANCE-ANNUAL', 'HTTP-ATTENDANCE-SICK') ORDER BY code`,
+    ).all() as Array<{ code: string; id: number }>;
+    const annualTypeId = leaveTypeIds.find((type) => type.code === "HTTP-ATTENDANCE-ANNUAL")!.id;
+    const sickTypeId = leaveTypeIds.find((type) => type.code === "HTTP-ATTENDANCE-SICK")!.id;
+
+    connection.prepare(
+      `INSERT INTO attendance (user_id, work_date, status, notes, source, marked_by)
+       VALUES (?, ?, 'LEAVE', 'Approved annual leave', 'SYSTEM', ?),
+              (?, ?, 'SICK', 'Approved sick leave', 'SYSTEM', ?)`,
+    ).run(leaveEmployeeId, today, managerId, sickEmployeeId, today, managerId);
+    connection.prepare(
+      `INSERT INTO leave_requests (reference, user_id, leave_type_id, start_date, end_date, working_days, status, decided_by)
+       VALUES ('HTTP-ATTENDANCE-LEAVE-APPROVED', ?, ?, ?, ?, 1, 'APPROVED', ?),
+              ('HTTP-ATTENDANCE-SICK-APPROVED', ?, ?, ?, ?, 1, 'APPROVED', ?)`,
+    ).run(leaveEmployeeId, annualTypeId, today, today, managerId, sickEmployeeId, sickTypeId, today, today, managerId);
+
+    const ordinaryJar = addSyntheticSession(ordinaryEmployeeId);
+    const ordinaryPage = await request(ordinaryJar, "/staff");
+    assert.equal(ordinaryPage.status, 200);
+    const clockInForm = actionForm(await ordinaryPage.text(), 'name="notes"');
+    clockInForm.set("status", "PRESENT");
+    clockInForm.set("notes", "eligible clock-in from authenticated HTTP session");
+
+    const beforeAttendance = connection.prepare(
+      `SELECT * FROM attendance WHERE user_id IN (?, ?) AND work_date = ? ORDER BY user_id`,
+    ).all(leaveEmployeeId, sickEmployeeId, today);
+    const beforeLeave = connection.prepare(
+      `SELECT * FROM leave_requests WHERE user_id IN (?, ?) ORDER BY id`,
+    ).all(leaveEmployeeId, sickEmployeeId);
+    const beforeAudits = connection.prepare(
+      `SELECT * FROM audit_log WHERE action GLOB 'ATTENDANCE_*' ORDER BY id`,
+    ).all();
+
+    for (const [employeeId, expectedStatus] of [[leaveEmployeeId, "LEAVE"], [sickEmployeeId, "SICK"]] as const) {
+      const employeeJar = addSyntheticSession(employeeId);
+      const response = await request(employeeJar, "/staff", {
+        method: "POST",
+        body: copyFormData(clockInForm),
+      });
+      assert.equal(response.status, 200, `${expectedStatus} action invocation returns safely`);
+      assert.deepEqual(connection.prepare(
+        `SELECT * FROM attendance WHERE user_id IN (?, ?) AND work_date = ? ORDER BY user_id`,
+      ).all(leaveEmployeeId, sickEmployeeId, today), beforeAttendance,
+      `${expectedStatus} clock-in leaves approved attendance unchanged`);
+      assert.deepEqual(connection.prepare(
+        `SELECT * FROM leave_requests WHERE user_id IN (?, ?) ORDER BY id`,
+      ).all(leaveEmployeeId, sickEmployeeId), beforeLeave,
+      `${expectedStatus} clock-in leaves the approved leave record unchanged`);
+      assert.deepEqual(connection.prepare(
+        `SELECT * FROM audit_log WHERE action GLOB 'ATTENDANCE_*' ORDER BY id`,
+      ).all(), beforeAudits, `${expectedStatus} rejection creates no successful attendance audit`);
+      assert.equal(connection.prepare(
+        `SELECT COUNT(*) AS n FROM attendance WHERE user_id = ? AND work_date = ? AND status = ?`,
+      ).get(employeeId, today, expectedStatus)?.n, 1);
+    }
+
+    const ordinaryResponse = await request(ordinaryJar, "/staff", {
+      method: "POST",
+      body: copyFormData(clockInForm),
+    });
+    assert.equal(ordinaryResponse.status, 200);
+    assert.equal(connection.prepare(
+      `SELECT status FROM attendance WHERE user_id = ? AND work_date = ?`,
+    ).get(ordinaryEmployeeId, today)?.status, "PRESENT");
+    assert.equal(connection.prepare(
+      `SELECT COUNT(*) AS n FROM audit_log WHERE actor_id = ? AND action = 'ATTENDANCE_MARKED' AND entity_id = ?`,
+    ).get(ordinaryEmployeeId, today)?.n, 1);
+    assert.deepEqual(connection.prepare(
+      `SELECT * FROM leave_requests WHERE user_id IN (?, ?) ORDER BY id`,
+    ).all(leaveEmployeeId, sickEmployeeId), beforeLeave,
+    "eligible clock-in does not alter other employees' leave records");
+  });
+
+  it("denies unauthenticated register access and direct attendance actions without writes or audits", async () => {
+    const managerJar = await actualLogin(accounts.manager.email);
+    const targetId = addAttendanceTarget("RBAC-ATTENDANCE-UNAUTH-01");
+    const workDate = "2099-05-01";
+    const page = await request(managerJar, `/admin/attendance?date=${workDate}`);
+    const overrideForm = await attendanceOverrideForm(managerJar, workDate, targetId);
+    const bulkForm = actionForm(await page.text(), "Mark all absent");
+    bulkForm.set("workDate", workDate);
+    bulkForm.set("userIds", String(targetId));
+    const before = attendanceSecuritySnapshot();
+
+    const register = await request({}, "/admin/attendance");
+    assert.ok([303, 307].includes(register.status));
+    assert.equal(new URL(register.headers.get("location")!, baseUrl).pathname, "/login");
+
+    for (const [name, form] of [["overrideAttendance", overrideForm], ["markRemainingAbsent", bulkForm]] as const) {
+      const response = await request({}, `/admin/attendance?date=${workDate}`, {
+        method: "POST",
+        body: copyFormData(form),
+      });
+      assert.ok([303, 307].includes(response.status), `${name} rejects an unauthenticated direct invocation`);
+      assert.equal(new URL(response.headers.get("location")!, baseUrl).pathname, "/login");
+      assert.deepEqual(attendanceSecuritySnapshot(), before, `${name} leaves attendance rows and mutation audits unchanged`);
+    }
+  });
+
+  it("denies Staff direct invocation of overrideAttendance without mutation or audit", async () => {
+    const managerJar = await actualLogin(accounts.manager.email);
+    const staffId = connection.prepare("SELECT id FROM users WHERE employee_number = ?")
+      .get(accounts.staff.employee)?.id as number;
+    const staffJar = addSyntheticSession(staffId);
+    const targetId = addAttendanceTarget("RBAC-ATTENDANCE-OVERRIDE-DENIED-01");
+    const workDate = "2099-05-04";
+    const form = await attendanceOverrideForm(managerJar, workDate, targetId);
+    const before = attendanceSecuritySnapshot();
+
+    const response = await request(staffJar, `/admin/attendance?date=${workDate}`, { method: "POST", body: form });
+    assert.ok([303, 307].includes(response.status));
+    assert.equal(new URL(response.headers.get("location")!, baseUrl).pathname, "/staff");
+    assert.deepEqual(attendanceSecuritySnapshot(), before,
+      "Staff cannot change another employee's attendance or create an override audit");
+  });
+
+  it("uses the authenticated employee for clock-in and clock-out despite forged userId fields", async () => {
+    const staffId = connection.prepare("SELECT id FROM users WHERE employee_number = ?")
+      .get(accounts.staff.employee)?.id as number;
+    const staffJar = addSyntheticSession(staffId);
+    const targetId = addAttendanceTarget("RBAC-ATTENDANCE-IDENTITY-TARGET-01");
+    const todayParts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Africa/Johannesburg", year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(new Date());
+    const today = `${todayParts.find((part) => part.type === "year")!.value}-${todayParts.find((part) => part.type === "month")!.value}-${todayParts.find((part) => part.type === "day")!.value}`;
+
+    const clockInPage = await request(staffJar, "/staff");
+    assert.equal(clockInPage.status, 200);
+    const clockInForm = actionForm(await clockInPage.text(), 'name="notes"');
+    clockInForm.set("status", "PRESENT");
+    clockInForm.set("notes", "authenticated identity regression");
+    clockInForm.set("userId", String(targetId));
+    const clockInResponse = await request(staffJar, "/staff", { method: "POST", body: clockInForm });
+    assert.equal(clockInResponse.status, 200);
+
+    const employeeClockIn = connection.prepare(
+      "SELECT status, notes FROM attendance WHERE user_id = ? AND work_date = ?",
+    ).get(staffId, today) as { status: string; notes: string } | undefined;
+    assert.deepEqual(employeeClockIn, { status: "PRESENT", notes: "authenticated identity regression" });
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM attendance WHERE user_id = ? AND work_date = ?")
+      .get(targetId, today)?.n, 0, "forged userId does not create a target employee row");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE actor_id = ? AND action = 'ATTENDANCE_MARKED' AND entity_id = ?")
+      .get(staffId, today)?.n, 1);
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE actor_id = ? AND action = 'ATTENDANCE_MARKED' AND entity_id = ?")
+      .get(targetId, today)?.n, 0, "clock-in audit actor remains the authenticated employee");
+
+    const clockOutPage = await request(staffJar, "/staff");
+    assert.equal(clockOutPage.status, 200);
+    const clockOutForm = actionForm(await clockOutPage.text(), "Clock out");
+    clockOutForm.set("action", "clock-out");
+    clockOutForm.set("userId", String(targetId));
+    const clockOutResponse = await request(staffJar, "/staff", { method: "POST", body: clockOutForm });
+    assert.equal(clockOutResponse.status, 200);
+
+    const employeeClockOut = connection.prepare(
+      "SELECT clock_out FROM attendance WHERE user_id = ? AND work_date = ?",
+    ).get(staffId, today) as { clock_out: string | null } | undefined;
+    assert.ok(employeeClockOut?.clock_out, "clock-out updates the authenticated employee's row");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM attendance WHERE user_id = ? AND work_date = ?")
+      .get(targetId, today)?.n, 0, "forged userId does not clock out the target employee");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE actor_id = ? AND action = 'ATTENDANCE_CLOCK_OUT' AND entity_id = ?")
+      .get(staffId, today)?.n, 1);
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE actor_id = ? AND action = 'ATTENDANCE_CLOCK_OUT' AND entity_id = ?")
+      .get(targetId, today)?.n, 0, "clock-out audit actor remains the authenticated employee");
+  });
+
+  it("rejects malformed or missing required override fields without changing rows or audits", async () => {
+    const managerJar = await actualLogin(accounts.manager.email);
+    const targetId = addAttendanceTarget("RBAC-ATTENDANCE-INVALID-OVERRIDE-01");
+    const workDate = "2099-05-04";
+    const template = await attendanceOverrideForm(managerJar, workDate, targetId);
+    const cases: Array<[string, (form: FormData) => void]> = [
+      ["missing date", (form) => form.delete("workDate")],
+      ["malformed date", (form) => form.set("workDate", "2099-02-30")],
+      ["missing employee id", (form) => form.delete("userId")],
+      ["malformed employee id", (form) => form.set("userId", "12employee")],
+      ["missing status", (form) => form.delete("status")],
+      ["malformed status", (form) => form.set("status", "ON_LEAVE")],
+      ["malformed clock-in time", (form) => form.set("clockIn", "24:00")],
+      ["malformed clock-out time", (form) => form.set("clockOut", "16:90")],
+    ];
+
+    for (const [description, mutate] of cases) {
+      const form = copyFormData(template);
+      mutate(form);
+      const before = attendanceSecuritySnapshot();
+      const response = await request(managerJar, `/admin/attendance?date=${workDate}`, { method: "POST", body: form });
+      assert.equal(response.status, 200, `${description} is safely rejected by the server action`);
+      assert.deepEqual(attendanceSecuritySnapshot(), before, `${description} cannot mutate attendance or create an audit`);
+    }
+
+    // Clock times are intentionally optional for status-only register corrections.
+    const statusOnly = copyFormData(template);
+    statusOnly.set("status", "ABSENT");
+    statusOnly.delete("clockIn");
+    statusOnly.delete("clockOut");
+    const accepted = await request(managerJar, `/admin/attendance?date=${workDate}`, { method: "POST", body: statusOnly });
+    assert.equal(accepted.status, 200);
+    assert.equal(connection.prepare("SELECT status FROM attendance WHERE user_id = ? AND work_date = ?")
+      .get(targetId, workDate)?.status, "ABSENT");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE actor_id = ? AND action = 'ATTENDANCE_OVERRIDE' AND entity_id = ?")
+      .get(assertSessionIdentity(managerJar, accounts.manager), `${targetId}:${workDate}`)?.n, 1,
+    "valid status-only correction writes exactly one audit despite omitted optional times");
+  });
+
+  it("rejects invalid bulk dates and IDs on direct action requests without rows or audits", async () => {
+    const managerJar = await actualLogin(accounts.manager.email);
+    const targetId = addAttendanceTarget("RBAC-ATTENDANCE-INVALID-BULK-01");
+    const workDate = "2099-05-04";
+    const page = await request(managerJar, `/admin/attendance?date=${workDate}`);
+    assert.equal(page.status, 200);
+    const template = actionForm(await page.text(), "Mark all absent");
+    const cases: Array<[string, (form: FormData) => void]> = [
+      ["missing date", (form) => form.delete("workDate")],
+      ["malformed date", (form) => form.set("workDate", "2099-02-30")],
+      ["missing IDs", (form) => form.delete("userIds")],
+      ["malformed ID list", (form) => form.set("userIds", `${targetId},not-an-id`)],
+      ["nonpositive ID", (form) => form.set("userIds", "0")],
+      ["unsafe numeric ID", (form) => form.set("userIds", "9007199254740992")],
+    ];
+
+    for (const [description, mutate] of cases) {
+      const form = copyFormData(template);
+      form.set("workDate", workDate);
+      form.set("userIds", String(targetId));
+      mutate(form);
+      const before = attendanceSecuritySnapshot();
+      const response = await request(managerJar, `/admin/attendance?date=${workDate}`, { method: "POST", body: form });
+      assert.equal(response.status, 200, `${description} returns controlled action feedback`);
+      assert.ok((await response.text()).includes("The attendance submission was invalid. No changes were made."));
+      assert.deepEqual(attendanceSecuritySnapshot(), before, `${description} cannot mutate attendance or create an audit`);
+    }
+  });
 });
 
 describe("RBAC-01 real HTTP login and logout flows", { concurrency: false }, () => {

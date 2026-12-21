@@ -1,12 +1,12 @@
 import Link from "next/link";
 import { requireManager } from "@/lib/auth";
 import { attendanceForDate, dailySummary, unmarkedStaff } from "@/lib/attendance";
-import { addDays, formatDate, isWorkingDay, today } from "@/lib/dates";
+import { addDays, calendarDateOrBusinessToday, formatDate, isWorkingDay } from "@/lib/dates";
 import { formatDistance } from "@/lib/geo";
 import { locationTrackingEnabled } from "@/lib/settings";
 import { Alert, Avatar, Badge, Card, PageHeader, StatTile, TableScroll, Td, Th } from "@/components/ui";
 import { IconPin } from "@/components/icons";
-import { markRemainingAbsent } from "./actions";
+import { BulkAbsenceForm } from "./bulk-absence-form";
 import { AttendanceRow } from "./row";
 
 export const dynamic = "force-dynamic";
@@ -17,9 +17,10 @@ export default async function AdminAttendancePage({
 }: {
   searchParams: Promise<{ date?: string }>;
 }) {
-  await requireManager();
+  const admin = await requireManager();
   const params = await searchParams;
-  const date = params.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date) ? params.date : today();
+  const now = new Date();
+  const date = calendarDateOrBusinessToday(params.date, now);
 
   const trackLocation = locationTrackingEnabled();
   const rows = attendanceForDate(date);
@@ -118,13 +119,7 @@ export default async function AdminAttendancePage({
         <Card
           title={`Not yet marked (${unmarked.length})`}
           action={
-            <form action={markRemainingAbsent}>
-              <input type="hidden" name="workDate" value={date} />
-              <input type="hidden" name="userIds" value={unmarked.map((u) => u.id).join(",")} />
-              <button type="submit" className="btn-secondary !px-3 !py-1.5 !text-xs">
-                Mark all absent
-              </button>
-            </form>
+            <BulkAbsenceForm workDate={date} userIds={unmarked.map((u) => u.id)} actorId={admin.id} />
           }
           padded={false}
         >

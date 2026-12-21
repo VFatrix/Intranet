@@ -1,6 +1,6 @@
 import { requireUser } from "@/lib/auth";
 import { attendanceForUser, attendanceStats } from "@/lib/attendance";
-import { addDays, formatDate, today } from "@/lib/dates";
+import { addDays, businessToday, formatDate } from "@/lib/dates";
 import { formatDistance } from "@/lib/geo";
 import { locationTrackingEnabled } from "@/lib/settings";
 import { Badge, Card, EmptyState, PageHeader, StatTile, TableScroll, Td, Th } from "@/components/ui";
@@ -19,8 +19,10 @@ export default async function StaffAttendancePage({
   const window = Number(days) === 90 ? 90 : Number(days) === 7 ? 7 : 30;
 
   const trackLocation = locationTrackingEnabled();
-  const stats = attendanceStats(user.id, window);
-  const rows = attendanceForUser(user.id, addDays(today(), -window), today());
+  const now = new Date();
+  const to = businessToday(now);
+  const stats = attendanceStats(user.id, window, now);
+  const rows = attendanceForUser(user.id, addDays(to, -window), to);
 
   return (
     <div className="space-y-5">

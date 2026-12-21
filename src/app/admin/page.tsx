@@ -8,7 +8,7 @@ import { upcomingCelebrations, calendarEntries } from "@/lib/calendar";
 import { activeWarnings } from "@/lib/documents";
 import { awaitingVerificationCount, expiringLicences, takeOnQueue } from "@/lib/take-on";
 import { pendingRegistrationCount } from "@/lib/registrations";
-import { addDays, formatDate, isWorkingDay, today } from "@/lib/dates";
+import { addDays, businessToday, formatDate, isWorkingDay, today } from "@/lib/dates";
 import { locationTrackingEnabled } from "@/lib/settings";
 import { Alert, Avatar, Badge, Card, EmptyState, Money, PageHeader, StatTile } from "@/components/ui";
 import { IconAlert, IconCake, IconPin } from "@/components/icons";
@@ -18,9 +18,10 @@ export const metadata = { title: "Back office · Avemel" };
 
 export default async function AdminDashboard() {
   const user = await requireManager();
-  const t = today();
-  const summary = dailySummary(t);
-  const unmarked = unmarkedStaff(t);
+  const attendanceDate = businessToday(new Date());
+  const calendarDate = today();
+  const summary = dailySummary(attendanceDate);
+  const unmarked = unmarkedStaff(attendanceDate);
   const onLeave = whoIsOnLeaveToday();
   const pendingLeave = leaveRequests({ status: "PENDING" }).slice(0, 6);
   const pendingLoans = loans({ status: "PENDING" });
@@ -29,10 +30,10 @@ export default async function AdminDashboard() {
   const celebrations = upcomingCelebrations(14);
   const outstanding = outstandingAccrualPeriods();
   const flagged = locationTrackingEnabled()
-    ? attendanceForDate(t).filter((r) => r.clock_in_in_fence === 0)
+    ? attendanceForDate(attendanceDate).filter((r) => r.clock_in_in_fence === 0)
     : [];
   const warnings = activeWarnings();
-  const events = calendarEntries(t, addDays(t, 14), { includeLeave: false, includeBirthdays: false });
+  const events = calendarEntries(calendarDate, addDays(calendarDate, 14), { includeLeave: false, includeBirthdays: false });
   const takeOnWaiting = awaitingVerificationCount();
   const newStarters = pendingRegistrationCount();
   const takeOnMissing = takeOnQueue().filter((q) => q.status === "NOT_STARTED").length;
@@ -42,7 +43,7 @@ export default async function AdminDashboard() {
     <div className="space-y-5">
       <PageHeader
         title={`Good ${new Date().getHours() < 12 ? "morning" : new Date().getHours() < 17 ? "afternoon" : "evening"}, ${user.first_name}`}
-        subtitle={`${formatDate(t)}${isWorkingDay(t) ? "" : " · not a working day"}`}
+        subtitle={`${formatDate(attendanceDate)}${isWorkingDay(attendanceDate) ? "" : " · not a working day"}`}
       />
 
       {outstanding.length > 0 ? (
