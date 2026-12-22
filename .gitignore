@@ -9,6 +9,8 @@ next-env.d.ts
 # Never commit real HR data: names, salaries, identity numbers or payslips.
 data/staff-import.csv
 data/temporary-passwords.csv
+/data/credential-handoff/
+*.json.pending
 data/*.csv
 !data/staff-import.example.csv
 data/*.db

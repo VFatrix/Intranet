@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
@@ -168,6 +168,68 @@ test("production issues a Secure demo gate cookie", async (t) => {
     const response = await postForm(server.base, "/demo-gate", { passcode, next: "/" });
     assert.equal(response.status, 303);
     assert.match(setCookie(response, "avemel_demo_gate", true), /;\s*HttpOnly(?:;|$)/i);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("plain staff import displays credentials once and rejects a repeated apply", async (t) => {
+  const dir = scratch(t);
+  const databasePath = join(dir, "handoff.db");
+  const token = randomBytes(32).toString("hex");
+  const cookie = `avemel_session=${token}`;
+  const db = new Database(databasePath);
+  try {
+    db.exec(readFileSync("src/lib/schema.sql", "utf8"));
+    db.exec(`INSERT INTO users (employee_number, first_name, last_name, email, password_hash, role, start_date)
+             VALUES ('ADMIN', 'Test', 'Administrator', 'admin@example.test', 'fixture', 'ADMIN', '2025-01-01')`);
+    db.prepare("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, 1, '2099-01-01')")
+      .run(createHash("sha256").update(token).digest("hex"));
+    db.prepare("INSERT INTO staff_import_batches (filename, uploaded_by, row_count, payload, status) VALUES ('synthetic.csv', 1, 1, ?, 'PENDING')")
+      .run(JSON.stringify([{ employee_number: "0007", first_name: "Fixture" }]));
+  } finally {
+    db.close();
+  }
+  const port = await freePort();
+  const server = await start(process.execPath, [standalone], port, {
+    env: { ...env, PORT: String(port), DATABASE_PATH: databasePath, UPLOAD_DIR: join(dir, "uploads"), DEMO_MODE: "0" },
+  });
+  const page = `${server.base}/admin/staff/import/1`;
+  try {
+    const preview = await fetch(page, { headers: { Cookie: cookie } });
+    assert.equal(preview.status, 200);
+    const html = await preview.text();
+    const applyForm = [...html.matchAll(/<form\b[\s\S]*?<\/form>/g)].find(([text]) => text.includes("Apply the import"))?.[0];
+    assert.ok(applyForm);
+    const form = new FormData();
+    for (const [tag, name] of applyForm.matchAll(/<input[^>]+name="(\$ACTION_[^"]+)"[^>]*>/g)) {
+      const value = tag.match(/\bvalue="([^"]*)"/)?.[1] ?? "";
+      form.set(name, value.replaceAll("&quot;", '"').replaceAll("&amp;", "&"));
+    }
+    assert.ok([...form.keys()].length);
+    form.set("batchId", "1");
+    const submit = () => fetch(page, { method: "POST", headers: { Cookie: cookie, Origin: server.base }, body: form, redirect: "manual" });
+    const applied = await submit();
+    assert.equal(applied.status, 200);
+    assert.match(applied.headers.get("cache-control") ?? "", /no-store/);
+    const rendered = (await applied.text()).split("<script>")[0];
+    assert.ok(rendered.includes("Temporary passwords"), "Handoff table must be in the plain HTML response");
+    const password = rendered.match(/Avemel-[a-zA-Z0-9_-]{16}/)?.[0];
+    assert.ok(password, "Expected a temporary password in the authenticated handoff only");
+    assert.ok(![...applied.headers.values()].some((value) => value.includes(password)));
+    const reread = await fetch(page, { headers: { Cookie: cookie } });
+    assert.ok(!(await reread.text()).includes(password));
+    const repeat = await submit();
+    assert.ok(!(await repeat.text()).includes(password));
+    const snapshot = new Database(databasePath, { readonly: true });
+    try {
+      assert.deepEqual(snapshot.prepare("SELECT count(*) AS n FROM users WHERE employee_number = '0007'").get(), { n: 1 });
+      assert.deepEqual(snapshot.prepare("SELECT status FROM staff_import_batches WHERE id = 1").get(), { status: "APPLIED" });
+      assert.deepEqual(snapshot.prepare("SELECT count(*) AS n FROM audit_log WHERE action = 'STAFF_IMPORTED'").get(), { n: 1 });
+      assert.ok(!JSON.stringify(snapshot.prepare("SELECT detail FROM audit_log").all()).includes(password));
+    } finally {
+      snapshot.close();
+    }
   } finally {
     await server.stop();
   }

@@ -94,9 +94,14 @@ const takeOnProgress = completeness(details);
         subtitle={`${person.employee_number} · ${person.job_title || "No job title"}${person.department ? ` · ${person.department}` : ""}`}
         action={
           <div className="flex items-center gap-2">
-            <Link href={`/admin/staff/${person.id}/documents`} className="btn-secondary">
-              File a document
-            </Link>
+           {canViewConfidential ? (
+  <Link
+    href={`/admin/staff/${person.id}/documents`}
+    className="btn-secondary"
+  >
+    File a document
+  </Link>
+) : null}
             <Link href="/admin/staff" className="btn-secondary">
               Back
             </Link>

@@ -7,11 +7,13 @@ import { Alert, Card, TableScroll, Td, Th } from "@/components/ui";
 
 export function ApplyPanel({
   batchId,
+  canApply,
   creates,
   updates,
   skipped,
 }: {
   batchId: number;
+  canApply: boolean;
   creates: number;
   updates: number;
   skipped: number;
@@ -23,15 +25,16 @@ export function ApplyPanel({
       <div className="space-y-5">
         <Alert tone="success">
           Imported: {state.created?.length ?? 0} created, {state.updated ?? 0} updated
-          {skipped > 0 ? `, ${skipped} left out` : ""}.
+          {state.skipped?.length ? `, ${state.skipped.length} left out` : ""}.
         </Alert>
 
         {state.created && state.created.length > 0 ? (
           <Card title={`Temporary passwords (${state.created.length})`} padded={false}>
             <div className="border-b border-ink-100 px-4 py-3">
               <Alert tone="warn">
-                Anyone whose identity number was in the file signs in with it — that is their password, per company
-                policy. The rest have a temporary password shown here once; copy it now and hand it over in person.
+                Give the employee their sign-in identifier and temporary password in person. They must choose a new
+                password at first sign-in. If a password is lost or disclosed, an administrator can reset it from the
+                employee’s staff record.
               </Alert>
             </div>
             <TableScroll>
@@ -74,6 +77,7 @@ export function ApplyPanel({
     );
   }
 
+  if (!canApply) return state.error ? <Alert tone="error">{state.error}</Alert> : null;
   const nothingToDo = creates === 0 && updates === 0;
 
   return (

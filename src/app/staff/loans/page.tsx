@@ -12,7 +12,11 @@ export const metadata = { title: "Loans and advances · Avemel" };
 export default async function StaffLoansPage({
   searchParams,
 }: {
-  searchParams: Promise<{ submitted?: string; withdrawn?: string }>;
+ searchParams: Promise<{
+  submitted?: string;
+  withdrawn?: string;
+  withdrawalError?: string;
+}>;
 }) {
   const user = await requireUser();
   const params = await searchParams;
@@ -36,8 +40,17 @@ export default async function StaffLoansPage({
           Your request has been sent to management. You will see the decision on this page.
         </Alert>
       ) : null}
-      {params.withdrawn ? <Alert tone="success">Your request has been withdrawn.</Alert> : null}
-
+      {params.withdrawalError === "1" ? (
+  <Alert tone="error">
+    Your request could not be withdrawn. Only pending loan
+    requests can be withdrawn. Please refresh the page and
+    try again.
+  </Alert>
+) : params.withdrawn === "1" ? (
+  <Alert tone="success">
+    Your request has been withdrawn.
+  </Alert>
+) : null}
       {mine.length === 0 ? (
         <Card>
           <EmptyState

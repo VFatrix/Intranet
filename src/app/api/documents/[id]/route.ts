@@ -14,8 +14,14 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
     return new NextResponse("Not signed in", { status: 401 });
   }
 
-  const { id } = await params;
-  const doc = documentById(Number(id));
+ const { id } = await params;
+const documentId = Number(id);
+
+if (!Number.isSafeInteger(documentId) || documentId <= 0) {
+  return new NextResponse("Not found", { status: 404 });
+}
+
+const doc = documentById(documentId);
   if (!doc) return new NextResponse("Not found", { status: 404 });
   if (documentAccess(user, doc) !== "allowed") return new NextResponse("Not found", { status: 404 });
 
@@ -27,6 +33,7 @@ export async function GET(_request: Request, { params }: { params: Promise<{ id:
         // inline so a phone previews a PDF or photo rather than downloading it
         "Content-Disposition": `inline; filename="${doc.original_name.replace(/"/g, "")}"`,
         "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
       },
     });
   } catch {

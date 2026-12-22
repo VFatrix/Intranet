@@ -2,24 +2,43 @@ import "server-only";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileTypeFromBuffer } from "file-type";
 import { audit, db } from "./db";
 import type { DocumentCategory, StaffDocument, User } from "./types";
 import { documentAccess } from "./document-access";
 
 const UPLOAD_DIR = path.resolve(process.env.UPLOAD_DIR ?? "data/uploads");
 const MAX_BYTES = 10 * 1024 * 1024;
+function resolveDocumentPath(storedName: string): string {
+  if (
+    !/^[a-f0-9]{40}(?:\.[a-zA-Z0-9.]{0,9})?$/.test(storedName)
+  ) {
+    throw new Error("Invalid document storage filename.");
+  }
 
-const ALLOWED_MIME = new Set([
-  "application/pdf",
-  "image/jpeg",
-  "image/png",
-  "image/heic",
-  "image/webp",
-  "application/msword",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.ms-excel",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-]);
+  const resolvedPath = path.resolve(UPLOAD_DIR, storedName);
+
+  if (path.dirname(resolvedPath) !== UPLOAD_DIR) {
+    throw new Error("Invalid document storage path.");
+  }
+
+  return resolvedPath;
+}
+const ALLOWED_FILE_TYPES: Record<string, readonly string[]> = {
+  "application/pdf": [".pdf"],
+  "image/jpeg": [".jpg", ".jpeg"],
+  "image/png": [".png"],
+  "image/heic": [".heic"],
+  "image/webp": [".webp"],
+  "application/msword": [".doc"],
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [
+    ".docx",
+  ],
+  "application/vnd.ms-excel": [".xls"],
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [
+    ".xlsx",
+  ],
+};
 
 export const CATEGORY_LABELS: Record<DocumentCategory, string> = {
   CONTRACT: "Employment contract",
@@ -70,18 +89,59 @@ export async function saveDocument(input: SaveDocumentInput): Promise<{ id: numb
   const file = input.file;
   if (!file || file.size === 0) return { error: "Choose a file to upload." };
   if (file.size > MAX_BYTES) return { error: "Files must be 10 MB or smaller." };
-  if (file.type && !ALLOWED_MIME.has(file.type)) {
-    return { error: "Only PDF, Word, Excel and image files can be uploaded." };
-  }
+  const mimeType = file.type.trim().toLowerCase();
+const extension = path.extname(file.name).toLowerCase();
+
+const allowedExtensions = Object.hasOwn(
+  ALLOWED_FILE_TYPES,
+  mimeType
+)
+  ? ALLOWED_FILE_TYPES[mimeType]
+  : undefined;
+
+if (!allowedExtensions) {
+  return {
+    error: "Only PDF, Word, Excel and supported image files can be uploaded.",
+  };
+}
+
+if (!allowedExtensions.includes(extension)) {
+  return {
+    error: "The file extension does not match the declared file type.",
+  };
+}
+  
 
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
   // Store under an opaque name so the original filename can never be used to
   // traverse the filesystem or guess another employee's document.
-  const ext = path.extname(file.name).slice(0, 10).replace(/[^a-zA-Z0-9.]/g, "");
-  const storedName = `${crypto.randomBytes(20).toString("hex")}${ext}`;
+ const storedName = `${crypto.randomBytes(20).toString("hex")}${extension}`;
   const buffer = Buffer.from(await file.arrayBuffer());
-  fs.writeFileSync(path.join(UPLOAD_DIR, storedName), buffer);
+  let detected: Awaited<ReturnType<typeof fileTypeFromBuffer>>;
+
+try {
+  detected = await fileTypeFromBuffer(buffer);
+} catch {
+  return {
+    error: "The uploaded file is invalid or corrupted.",
+  };
+}
+
+if (!detected) {
+  return {
+    error: "The actual file format could not be verified.",
+  };
+}
+
+if (detected.mime !== mimeType) {
+  return {
+    error: "The file content does not match the declared file type.",
+  };
+}
+fs.writeFileSync(resolveDocumentPath(storedName), buffer, {
+  flag: "wx",
+});
 
   const requiresAck =
     input.requiresAcknowledgement ?? ACKNOWLEDGEMENT_CATEGORIES.includes(input.category);
@@ -100,7 +160,7 @@ export async function saveDocument(input: SaveDocumentInput): Promise<{ id: numb
       input.title.trim() || file.name,
       file.name,
       storedName,
-      file.type || "application/octet-stream",
+      mimeType,
       file.size,
       input.periodYear ?? null,
       input.periodMonth ?? null,
@@ -151,15 +211,15 @@ export function canRead(doc: StaffDocument, viewer: User): boolean {
 }
 
 export function readFile(doc: StaffDocument): Buffer {
-  // Re-derive the path from the stored name only; never trust user input here.
-  const safe = path.basename(doc.stored_name);
-  return fs.readFileSync(path.join(UPLOAD_DIR, safe));
+  return fs.readFileSync(
+    resolveDocumentPath(doc.stored_name)
+  );
 }
 
 export function deleteDocument(actorId: number, id: number): void {
   const doc = documentById(id);
   if (!doc) return;
-  const file = path.join(UPLOAD_DIR, path.basename(doc.stored_name));
+  const file = resolveDocumentPath(doc.stored_name);
   if (fs.existsSync(file)) fs.unlinkSync(file);
   db().prepare(`DELETE FROM documents WHERE id = ?`).run(id);
   audit(actorId, "DOCUMENT_DELETED", "documents", id, doc.title);

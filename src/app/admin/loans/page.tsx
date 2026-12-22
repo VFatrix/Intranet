@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { requireManager } from "@/lib/auth";
+import { requireAdmin } from "@/lib/auth";
 import { deductionSchedule, loans } from "@/lib/loans";
 import { formatDate, formatDateTime, monthLabel } from "@/lib/dates";
 import { Avatar, Badge, Card, EmptyState, Money, PageHeader, TableScroll, Td, Th } from "@/components/ui";
@@ -20,7 +20,7 @@ export default async function AdminLoansPage({
 }: {
   searchParams: Promise<{ status?: string }>;
 }) {
-  await requireManager();
+  await requireAdmin();
   const { status = "PENDING" } = await searchParams;
   const list = loans({ status });
 

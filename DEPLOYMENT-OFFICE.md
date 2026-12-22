@@ -228,14 +228,8 @@ Use Option A for staff who need off-site access.
 
 ## Loading the staff
 
-Exactly as in `DEPLOYMENT.md` — bootstrap, then import the roster:
-
-```bash
-docker compose exec app npx tsx scripts/bootstrap.ts
-docker compose cp staff-import.csv app:/app/data/staff-import.csv
-docker compose exec app npx tsx scripts/import-staff.ts /app/data/staff-import.csv --dry-run
-docker compose exec app npx tsx scripts/import-staff.ts /app/data/staff-import.csv
-```
+Follow the [staff import and credential handoff instructions](DEPLOYMENT.md#loading-the-staff)
+to bootstrap, preview, and apply the roster.
 
 ## Backups — and getting them out of the building
 

@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { requireManager } from "@/lib/auth";
+import { requireAdmin } from "@/lib/auth";
 import { AFFORDABILITY_CEILING, checkAffordability, loanById, repaymentsFor } from "@/lib/loans";
 import { documentsFor, formatBytes } from "@/lib/documents";
 import { userById } from "@/lib/users";
@@ -13,7 +13,7 @@ import { markRepaymentPaid } from "../actions";
 export const dynamic = "force-dynamic";
 
 export default async function AdminLoanDetail({ params }: { params: Promise<{ id: string }> }) {
-  const manager = await requireManager();
+  const manager = await requireAdmin();
   const { id } = await params;
 
   const loan = loanById(Number(id));

@@ -17,13 +17,25 @@ export const IMPORT_COLUMNS = [
 
 /** Only employee_number and first_name are actually required. */
 export const REQUIRED_COLUMNS = ["employee_number", "first_name"] as const;
+const STAFF_COLUMNS = new Set<string>(IMPORT_COLUMNS);
+export const CREDENTIAL_COLUMN_ERROR = "Remove credential columns from the staff CSV before importing it.";
+
+function isCredentialColumn(column: string): boolean {
+  const name = column.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return /password|passwd|passphrase|passcode|credential|secret|token|apikey|privatekey|recoverycode|onetimecode/.test(name) ||
+    /^(?:login|initial|temporary|temp|reset|user|auth|hashed)?(?:pass|pwd|pin|otp)(?:hash|digest|code)?$/.test(name);
+}
+
+export function hasCredentialColumns(rows: Record<string, string>[]): boolean {
+  return rows.some((row) => Object.keys(row).some(isCredentialColumn));
+}
 
 // ---------------------------------------------------------------------------
 // Parsing
 // ---------------------------------------------------------------------------
 
 /** CSV reader handling quoted fields, embedded commas and escaped quotes. */
-export function parseCsv(text: string): Record<string, string>[] {
+export function parseCsv(text: string, { staffOnly = false } = {}): Record<string, string>[] {
   const rows: string[][] = [];
   let row: string[] = [];
   let field = "";
@@ -63,7 +75,11 @@ export function parseCsv(text: string): Record<string, string>[] {
   if (!header) return [];
 
   const keys = header.map((h) => h.trim().toLowerCase().replace(/\s+/g, "_"));
-  return body.map((cells) => Object.fromEntries(keys.map((k, i) => [k, (cells[i] ?? "").trim()])));
+  if (staffOnly && keys.some(isCredentialColumn)) throw new Error(CREDENTIAL_COLUMN_ERROR);
+
+  const columns = keys.map((key, index) => ({ key, index }))
+    .filter(({ key }) => !staffOnly || STAFF_COLUMNS.has(key));
+  return body.map((cells) => Object.fromEntries(columns.map(({ key, index }) => [key, (cells[index] ?? "").trim()])));
 }
 
 export function missingColumns(rows: Record<string, string>[]): string[] {

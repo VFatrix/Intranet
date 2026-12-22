@@ -123,20 +123,68 @@ docker compose exec app npx tsx scripts/bootstrap.ts
 # Then load the roster. Copy the CSV onto the server first.
 docker compose cp staff-import.csv app:/app/data/staff-import.csv
 docker compose exec app npx tsx scripts/import-staff.ts /app/data/staff-import.csv --dry-run
-docker compose exec app npx tsx scripts/import-staff.ts /app/data/staff-import.csv
 ```
 
-Run the dry run first and read what it says it will change. Temporary passwords
-are written to `/app/data/temporary-passwords.csv` — copy them out, hand them
-over, then delete the file:
+Review the dry run. Existing accounts can be updated without producing an
+export. For an initial import that creates accounts, explicitly name an unused
+JSON file in a private directory owned by the import user. For example, in the app
+container (create the directory once):
 
 ```bash
-docker compose cp app:/app/data/temporary-passwords.csv ./passwords.csv
-docker compose exec app rm /app/data/temporary-passwords.csv
+docker compose exec app mkdir -m 700 /app/data/credential-handoff
+docker compose exec app npx tsx scripts/import-staff.ts /app/data/staff-import.csv --credentials-out /app/data/credential-handoff/first-import.json
 ```
 
-After the first import you can do this from the app instead, under
-**Back office → Staff → Import from a file**.
+For a CLI import run directly on Windows, use an existing directory on a local
+NTFS drive whose protected ACL grants access only to your user, SYSTEM or local
+Administrators. The directory must be owned by the import user and reached
+through trusted parents without reparse points. For example, create a
+new directory outside the repository and then set its ACL in PowerShell:
+
+```powershell
+$deliveryFolder = New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA 'Avemel-CredentialHandoff')
+$deliverySid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$deliveryAcl = [Security.AccessControl.DirectorySecurity]::new()
+$deliveryAcl.SetOwner($deliverySid)
+$deliveryAcl.SetAccessRuleProtection($true, $false)
+$deliveryAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($deliverySid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+Set-Acl -LiteralPath $deliveryFolder.FullName -AclObject $deliveryAcl
+npm run staff:import -- data/staff-import.csv --credentials-out (Join-Path $deliveryFolder.FullName 'first-import.json')
+```
+
+Keep the export directory out of shared folders, sync, backups, and version
+control. The command writes `first-import.json.pending` before committing the
+roster. After SQLite commits, it publishes `first-import.json` through an
+exclusive hard link on the same filesystem. Use only the JSON file from a run
+that confirmed publication. Open it in a trusted text viewer, give each
+employee their own sign-in identifier and temporary password in person, then
+remove both files for that run. Employees choose a new password at first sign-in.
+
+**After a failure or interruption**, treat pending files as unusable even if
+their contents look complete. SQLite and filesystem publication are separate
+operations. An incomplete run may have committed accounts without confirming
+the JSON publication. Compare the roster with the intended batch before retrying.
+If the accounts were never created, correct the destination and retry with a
+new filename. If accounts were created, an administrator verifies each employee
+through the usual HR process and uses **Reset password** on the staff record.
+Give the replacement in person. The reset revokes existing sessions, and
+reimporting the roster preserves existing passwords. For a first import with
+no usable administrator login, arrange a verified pre-import recovery point in
+advance and use the authorised restore procedure below if reissue is unavailable.
+
+The CLI leaves pending paths for the operator to review and remove. After a
+failure, remove only files you can attribute to the failed run with the directory
+under your control. Node's filesystem APIs do not provide portable, handle-based
+unlink or link publication. The CLI verifies file identity and content around
+publication and relies on a private directory protected from concurrent changes
+by other processes using the same account. POSIX requires an owner-only
+directory, trusted parents and a filesystem that supports exclusive creation
+and hard links. Windows requires local NTFS and verifies the ACL on the open file.
+
+After the first import, use **Back office → Staff → Import from a file** to
+hand out temporary credentials from the administrator screen without an export.
+Keep credential columns out of all roster uploads. Employee numbers, identity
+numbers and email addresses remain supported roster fields.
 
 ## Hardening a rented server
 

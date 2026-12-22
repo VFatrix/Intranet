@@ -46,6 +46,7 @@ export default async function ImportPreviewPage({ params }: { params: Promise<{ 
         <Alert tone={batch.status === "APPLIED" ? "success" : "info"}>
           This upload has already been {batch.status.toLowerCase()}.{batch.summary ? ` ${batch.summary}.` : ""} The
           comparison below is against the records as they stand now.
+          {batch.status === "APPLIED" ? " If a temporary password was lost, reset it from the employee’s staff record." : null}
         </Alert>
       ) : null}
 
@@ -117,14 +118,14 @@ export default async function ImportPreviewPage({ params }: { params: Promise<{ 
         </Alert>
       ) : null}
 
-      {batch.status === "PENDING" ? (
-        <ApplyPanel
-          batchId={batch.id}
-          creates={preview.creates}
-          updates={preview.updates}
-          skipped={preview.skipped}
-        />
-      ) : null}
+      <ApplyPanel
+        key={batch.id}
+        batchId={batch.id}
+        canApply={batch.status === "PENDING"}
+        creates={preview.creates}
+        updates={preview.updates}
+        skipped={preview.skipped}
+      />
     </div>
   );
 }

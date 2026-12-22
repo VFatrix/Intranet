@@ -29,15 +29,16 @@ cp .env.example .env.local     # then set SESSION_SECRET
 
 ```bash
 npm run db:fresh        # divisions, leave types, public holidays, office site
-npm run staff:import    # loads data/staff-import.csv
+npm run staff:import -- --dry-run
 npm run dev
 ```
 
 `data/staff-import.example.csv` shows the columns. The import matches on
 employee number, so it can be re-run whenever payroll changes — existing people
-are updated in place and keep their attendance, leave and documents. Temporary
-passwords for newly created accounts are written to
-`data/temporary-passwords.csv`; hand them out, then delete the file.
+are updated in place and keep their attendance, leave and documents. Follow the
+[first import and credential handoff instructions](DEPLOYMENT.md#loading-the-staff)
+to create accounts. Once an administrator can sign in, the staff import screen
+can deliver temporary passwords in person without an export.
 
 **Nothing under `data/` is committed.** Real names, salaries, identity numbers
 and uploaded documents stay on the machine running the app and never enter
@@ -354,8 +355,7 @@ has opened it and who has not — which matters for a policy notice.
 This app holds identity numbers, salaries, medical certificates and disciplinary
 records. Under POPIA that is special personal information: keep the database
 file and `data/uploads/` on encrypted storage, restrict who holds Administrator
-access, back it up somewhere equally protected, and delete
-`data/temporary-passwords.csv` once the passwords have been handed out.
+access, and back it up somewhere equally protected.
 
 ---
 

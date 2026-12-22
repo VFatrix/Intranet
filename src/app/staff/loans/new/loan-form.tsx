@@ -97,6 +97,7 @@ export function LoanRequestForm({
               name="amount"
               type="number"
               min="1"
+              max="1000000"
               step="0.01"
               required
               className="field"
@@ -123,8 +124,13 @@ export function LoanRequestForm({
                   {m} month{m === 1 ? "" : "s"}
                 </option>
               ))}
-            </select>
-            {kind === "SALARY_ADVANCE" ? (
+           </select>
+
+{kind === "SALARY_ADVANCE" ? (
+  <input type="hidden" name="months" value="1" />
+) : null}
+
+{kind === "SALARY_ADVANCE" ? (
               <p className="mt-1 text-xs text-ink-500">An advance is recovered in full from your next payslip.</p>
             ) : null}
           </div>
@@ -186,8 +192,12 @@ export function LoanRequestForm({
         </Alert>
 
         <label className="mt-3 flex items-start gap-3">
-          <input type="checkbox" name="declaration" className="mt-0.5 h-4 w-4 accent-brand-700" />
-          <span className="text-sm leading-relaxed text-ink-700">
+         <input
+  type="checkbox"
+  name="declaration"
+  required
+  className="mt-0.5 h-4 w-4 accent-brand-700"
+/> <span className="text-sm leading-relaxed text-ink-700">
             I confirm the information above is correct, and I authorise Avemel to recover the approved amount from my
             salary in accordance with the repayment schedule.
           </span>
