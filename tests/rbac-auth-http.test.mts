@@ -1079,6 +1079,76 @@ describe("attendance HTTP authorization and server-action validation", { concurr
   });
 });
 
+describe("loan HTTP authorization and truthful attachment feedback", { concurrency: false }, () => {
+  it("requires an authenticated staff applicant and denies Staff direct loan approval", async () => {
+    const staffJar = await actualLogin(accounts.staff.email, "/staff/loans/new");
+    const staffId = assertSessionIdentity(staffJar, accounts.staff);
+    const page = await request(staffJar, "/staff/loans/new");
+    assert.equal(page.status, 200);
+    const form = actionForm(await page.text(), 'name="amount"');
+    form.set("kind", "LOAN");
+    form.set("amount", "100.00");
+    form.set("months", "1");
+    form.set("reason", "Synthetic HTTP loan authorization request");
+    form.set("declaration", "on");
+    const beforeCount = connection.prepare("SELECT COUNT(*) AS n FROM loans").get()?.n;
+    const beforeAudits = connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action LIKE 'LOAN_%'").get()?.n;
+
+    const unauthenticated = await request({}, "/staff/loans/new", { method: "POST", body: copyFormData(form) });
+    assert.ok([303, 307].includes(unauthenticated.status));
+    assert.equal(new URL(unauthenticated.headers.get("location")!, baseUrl).pathname, "/login");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM loans").get()?.n, beforeCount);
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action LIKE 'LOAN_%'").get()?.n, beforeAudits);
+
+    const applied = await request(staffJar, "/staff/loans/new", { method: "POST", body: copyFormData(form) });
+    assert.ok([303, 307].includes(applied.status));
+    assert.equal(new URL(applied.headers.get("location")!, baseUrl).pathname, "/staff/loans");
+    const loanId = connection.prepare("SELECT id FROM loans WHERE user_id = ? AND status = 'PENDING'").get(staffId)?.id as number;
+    assert.ok(loanId > 0, "authenticated staff request creates a pending loan for the session owner");
+    const managerJar = await actualLogin(accounts.manager.email);
+    const detail = await request(managerJar, `/admin/loans/${loanId}`);
+    assert.equal(detail.status, 200);
+    const decisionForm = actionForm(await detail.text(), 'name="amount"');
+    decisionForm.set("id", String(loanId));
+    decisionForm.set("decision", "approve");
+    decisionForm.set("amount", "100.00");
+    decisionForm.set("months", "1");
+    decisionForm.set("interestRate", "0");
+    decisionForm.set("firstDeduction", "");
+    decisionForm.set("note", "Unauthorized test decision");
+    const denied = await request(staffJar, `/admin/loans/${loanId}`, { method: "POST", body: decisionForm });
+    assert.ok([303, 307].includes(denied.status));
+    assert.equal(connection.prepare("SELECT status FROM loans WHERE id = ?").get(loanId)?.status, "PENDING");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'LOAN_APPROVED' AND entity_id = ?")
+      .get(String(loanId))?.n, 0);
+  });
+
+  it("reports that a request committed when its optional attachment is rejected", async () => {
+    const staffId = addAttendanceTarget("RBAC-LOAN-ATTACHMENT-FAILURE-01");
+    const staffJar = addSyntheticSession(staffId);
+    const page = await request(staffJar, "/staff/loans/new");
+    assert.equal(page.status, 200);
+    const form = actionForm(await page.text(), 'name="amount"');
+    form.set("kind", "LOAN");
+    form.set("amount", "125.50");
+    form.set("months", "1");
+    form.set("reason", "Synthetic attachment feedback request");
+    form.set("declaration", "on");
+    form.set("supporting", new File(["not a supported attachment"], "unsupported.txt", { type: "text/plain" }));
+
+    const response = await request(staffJar, "/staff/loans/new", { method: "POST", body: form });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.ok(body.includes("Your request was submitted, but the supporting document could not be confirmed"), body);
+    assert.ok(body.includes("Only PDF, Word, Excel and image files can be uploaded."), body);
+    const loan = connection.prepare("SELECT id, status FROM loans WHERE user_id = ? AND reason = ?")
+      .get(staffId, "Synthetic attachment feedback request") as { id: number; status: string } | undefined;
+    assert.ok(loan && loan.id > 0);
+    assert.equal(loan.status, "PENDING");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM documents WHERE loan_id = ?").get(loan.id)?.n, 0);
+  });
+});
+
 describe("RBAC-01 real HTTP login and logout flows", { concurrency: false }, () => {
   it("logs Admin in, logs out, then denies Manager the requested Admin-only destination", async () => {
     const jar: SessionJar = {};

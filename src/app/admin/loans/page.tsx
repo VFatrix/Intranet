@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { requireManager } from "@/lib/auth";
 import { deductionSchedule, loans } from "@/lib/loans";
+import { businessToday } from "@/lib/date-utils";
 import { formatDate, formatDateTime, monthLabel } from "@/lib/dates";
 import { Avatar, Badge, Card, EmptyState, Money, PageHeader, TableScroll, Td, Th } from "@/components/ui";
 
@@ -24,8 +25,8 @@ export default async function AdminLoansPage({
   const { status = "PENDING" } = await searchParams;
   const list = loans({ status });
 
-  const now = new Date();
-  const deductions = deductionSchedule(now.getFullYear(), now.getMonth() + 1);
+  const [year, month] = businessToday().split("-").map(Number);
+  const deductions = deductionSchedule(year, month);
   const deductionTotal = deductions.reduce((sum, d) => sum + d.amount_due, 0);
 
   return (
@@ -109,7 +110,7 @@ export default async function AdminLoansPage({
       </Card>
 
       <Card
-        title={`Payroll deductions due — ${monthLabel(now.getFullYear(), now.getMonth() + 1)}`}
+        title={`Payroll deductions due — ${monthLabel(year, month)}`}
         action={<span className="text-sm font-bold text-ink-900">{deductionTotal.toFixed(2)}</span>}
         padded={false}
       >

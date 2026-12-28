@@ -9,18 +9,20 @@ import { saveDocument } from "@/lib/documents";
 export interface LoanFormState {
   errors: string[];
   values?: Record<string, string>;
+  notice?: { tone: "warn"; message: string };
 }
 
 export async function submitLoanRequest(_prev: LoanFormState, formData: FormData): Promise<LoanFormState> {
   const user = await requireUser();
 
+  const rawKind = formData.get("kind");
+  const rawMonths = formData.get("months");
+  const kind: "LOAN" | "SALARY_ADVANCE" = rawKind === "SALARY_ADVANCE" ? "SALARY_ADVANCE" : "LOAN";
   const input = {
     userId: user.id,
-    kind: (String(formData.get("kind") ?? "LOAN") === "SALARY_ADVANCE" ? "SALARY_ADVANCE" : "LOAN") as
-      | "LOAN"
-      | "SALARY_ADVANCE",
+    kind,
     amount: Number(formData.get("amount")),
-    months: Number(formData.get("months")) || 1,
+    months: rawKind === "SALARY_ADVANCE" ? 1 : Number(rawMonths),
     reason: String(formData.get("reason") ?? ""),
   };
 
@@ -32,6 +34,10 @@ export async function submitLoanRequest(_prev: LoanFormState, formData: FormData
   };
 
   const errors = validateLoan(input);
+  if (rawKind !== null && rawKind !== "LOAN" && rawKind !== "SALARY_ADVANCE") errors.push("Choose a valid request type.");
+  if (rawKind === "SALARY_ADVANCE" && rawMonths !== null && rawMonths !== "1") {
+    errors.push("A salary advance must be recovered in one deduction.");
+  }
   if (formData.get("declaration") !== "on") {
     errors.push("Tick the declaration to confirm you accept the payroll deduction.");
   }
@@ -41,17 +47,32 @@ export async function submitLoanRequest(_prev: LoanFormState, formData: FormData
 
   const file = formData.get("supporting");
   if (file instanceof File && file.size > 0) {
-    const saved = await saveDocument({
-      userId: user.id,
-      category: "OTHER",
-      title: `Supporting document — loan request`,
-      file,
-      loanId,
-      uploadedBy: user.id,
-      staffVisible: true,
-      requiresAcknowledgement: false,
-    });
-    if ("error" in saved) return { errors: [saved.error], values };
+    let attachmentError: string | undefined;
+    try {
+      const saved = await saveDocument({
+        userId: user.id,
+        category: "OTHER",
+        title: `Supporting document — loan request`,
+        file,
+        loanId,
+        uploadedBy: user.id,
+        staffVisible: true,
+        requiresAcknowledgement: false,
+      });
+      if ("error" in saved) attachmentError = saved.error;
+    } catch {
+      attachmentError = "the upload did not finish cleanly";
+    }
+    if (attachmentError) {
+      return {
+        errors: [],
+        values,
+        notice: {
+          tone: "warn",
+          message: `Your request was submitted, but the supporting document could not be confirmed: ${attachmentError}. Contact management to confirm its status before retrying.`,
+        },
+      };
+    }
   }
 
   revalidatePath("/staff/loans");
@@ -62,10 +83,11 @@ export async function submitLoanRequest(_prev: LoanFormState, formData: FormData
 export async function withdrawLoan(formData: FormData) {
   const user = await requireUser();
   const id = Number(formData.get("id"));
+  if (!Number.isSafeInteger(id) || id <= 0) redirect("/staff/loans");
   const loan = loanById(id);
   if (!loan || loan.user_id !== user.id) redirect("/staff/loans");
 
-  cancelLoan(id, user.id);
+  if (!cancelLoan(id, user.id)) redirect("/staff/loans?withdrawal=unchanged");
   revalidatePath("/staff/loans");
   redirect("/staff/loans?withdrawn=1");
 }

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { requireManager } from "@/lib/auth";
@@ -154,6 +155,7 @@ export default async function AdminLoanDetail({ params }: { params: Promise<{ id
                             <form action={markRepaymentPaid}>
                               <input type="hidden" name="repaymentId" value={r.id} />
                               <input type="hidden" name="loanId" value={loan.id} />
+                              <input type="hidden" name="operationId" value={randomUUID()} />
                               <input type="hidden" name="amount" value={r.amount_due - r.amount_paid} />
                               <button type="submit" className="text-xs font-semibold text-brand-700 hover:underline">
                                 Mark recovered

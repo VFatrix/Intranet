@@ -42,6 +42,7 @@ export function LoanRequestForm({
   return (
     <form action={action} className="space-y-5">
       <ErrorList errors={state.errors} />
+      {state.notice ? <Alert tone={state.notice.tone}>{state.notice.message}</Alert> : null}
 
       <section className="card p-4">
         <h2 className="mb-3 text-sm font-semibold text-ink-800">1. What are you asking for?</h2>

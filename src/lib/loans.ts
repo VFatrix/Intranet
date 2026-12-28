@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { audit, db } from "./db";
-import { addDays, fromISO, toISO } from "./dates";
+import { businessToday, isCalendarDate } from "./date-utils";
 import type { Loan, LoanRepayment } from "./types";
 
 /**
@@ -9,12 +10,13 @@ import type { Loan, LoanRepayment } from "./types";
  */
 export const AFFORDABILITY_CEILING = 0.33;
 
-export function nextLoanReference(): string {
-  const year = new Date().getFullYear();
-  const row = db()
-    .prepare(`SELECT COUNT(*) AS n FROM loans WHERE reference LIKE ?`)
-    .get(`LN-${year}-%`) as { n: number };
-  return `LN-${year}-${String(row.n + 1).padStart(4, "0")}`;
+function nextLoanReference(conn: ReturnType<typeof db>, year: number): string {
+  const prefix = `LN-${year}-`;
+  const row = conn.prepare(
+    `SELECT COALESCE(MAX(CAST(SUBSTR(reference, ?) AS INTEGER)), 0) AS n
+     FROM loans WHERE reference LIKE ?`,
+  ).get(prefix.length + 1, `${prefix}%`) as { n: number };
+  return `${prefix}${String(row.n + 1).padStart(4, "0")}`;
 }
 
 function round2(n: number): number {
@@ -27,13 +29,29 @@ function round2(n: number): number {
  * instalments. An interest-free loan simply divides the principal.
  */
 export function quote(principal: number, months: number, annualRatePct: number) {
-  const term = Math.max(1, Math.round(months));
-  const interest = round2(principal * (annualRatePct / 100) * (term / 12));
-  const total = round2(principal + interest);
-  const instalment = round2(total / term);
+  if (!isMoney(principal) || !Number.isSafeInteger(months) || months < 1 || months > 36 ||
+      !Number.isFinite(annualRatePct) || annualRatePct < 0 || annualRatePct > 100) {
+    throw new Error("The loan terms are invalid.");
+  }
+  const term = months;
+  const principalCents = toCents(principal);
+  const interestCents = Math.round(principalCents * (annualRatePct / 100) * (term / 12));
+  const totalCents = principalCents + interestCents;
+  const instalmentCents = Math.round(totalCents / term);
+  const interest = interestCents / 100;
+  const total = totalCents / 100;
+  const instalment = instalmentCents / 100;
   // Absorb rounding drift into the final instalment so the schedule sums exactly.
-  const final = round2(total - instalment * (term - 1));
-  return { term, interest, total, instalment, finalInstalment: final };
+  return { term, interest, total, instalment, finalInstalment: (totalCents - instalmentCents * (term - 1)) / 100 };
+}
+
+function toCents(amount: number): number {
+  return Math.round(amount * 100);
+}
+
+function isMoney(amount: number): boolean {
+  return Number.isFinite(amount) && amount > 0 && amount <= 1_000_000 &&
+    Math.abs(amount * 100 - Math.round(amount * 100)) < 1e-7;
 }
 
 export interface AffordabilityCheck {
@@ -62,11 +80,11 @@ export function checkAffordability(userId: number, proposedMonthly: number): Aff
   const ceiling = round2(basicSalary * AFFORDABILITY_CEILING);
   const combined = round2(existing + proposedMonthly);
 
-  if (basicSalary <= 0) {
+  if (!Number.isFinite(basicSalary) || basicSalary <= 0) {
     return {
       basicSalary, existingMonthly: existing, proposedMonthly, ceiling,
-      affordable: true,
-      message: "No salary on record, so affordability could not be checked automatically.",
+      affordable: false,
+      message: "A valid basic salary is required before this request can be approved.",
     };
   }
 
@@ -93,10 +111,13 @@ export interface LoanInput {
 
 export function validateLoan(input: LoanInput): string[] {
   const errors: string[] = [];
-  if (!(input.amount > 0)) errors.push("Enter the amount you need.");
-  if (input.amount > 1_000_000) errors.push("That amount looks wrong — check the figure.");
-  if (!(input.months >= 1)) errors.push("Repayment must run over at least one month.");
-  if (input.months > 36) errors.push("Repayment cannot be spread over more than 36 months.");
+  if (!Number.isSafeInteger(input.userId) || input.userId <= 0) errors.push("The employee account is invalid.");
+  if (!Number.isFinite(input.amount) || input.amount <= 0) errors.push("Enter a valid amount.");
+  else if (input.amount > 1_000_000) errors.push("The maximum request is R1,000,000.");
+  else if (Math.abs(input.amount * 100 - Math.round(input.amount * 100)) >= 1e-7) errors.push("Enter an amount in whole cents.");
+  if (!Number.isSafeInteger(input.months) || input.months < 1) errors.push("Repayment must run over a whole number of months.");
+  else if (input.months > 36) errors.push("Repayment cannot be spread over more than 36 months.");
+  if (input.kind !== "LOAN" && input.kind !== "SALARY_ADVANCE") errors.push("Choose a valid request type.");
   if (input.kind === "SALARY_ADVANCE" && input.months > 1) {
     errors.push("A salary advance is recovered from the next payslip, so it is a single deduction.");
   }
@@ -111,22 +132,24 @@ export function validateLoan(input: LoanInput): string[] {
 }
 
 export function createLoanRequest(input: LoanInput): number {
-  const reference = nextLoanReference();
-  const info = db()
-    .prepare(
+  const conn = db();
+  return conn.transaction(() => {
+    const errors = validateLoan(input);
+    if (errors.length) throw new Error(errors.join(" "));
+    const reference = nextLoanReference(conn, Number(businessToday().slice(0, 4)));
+    const info = conn.prepare(
       `INSERT INTO loans (reference, user_id, kind, amount_requested, reason, repayment_months, status)
        VALUES (?, ?, ?, ?, ?, ?, 'PENDING')`,
-    )
-    .run(reference, input.userId, input.kind, round2(input.amount), input.reason.trim(), input.months);
-
-  audit(input.userId, "LOAN_REQUESTED", "loans", info.lastInsertRowid, `${reference}, ${input.amount}`);
-  return Number(info.lastInsertRowid);
+    ).run(reference, input.userId, input.kind, toCents(input.amount) / 100, input.reason.trim(), input.months);
+    audit(input.userId, "LOAN_REQUESTED", "loans", info.lastInsertRowid, `${reference}, ${input.amount}`);
+    return Number(info.lastInsertRowid);
+  }).immediate();
 }
 
 /** First deduction defaults to the last day of the month after approval. */
-function defaultFirstDeduction(): string {
-  const d = new Date();
-  return toISO(new Date(d.getFullYear(), d.getMonth() + 2, 0));
+function defaultFirstDeduction(approvalDate: string): string {
+  const [year, month] = approvalDate.split("-").map(Number);
+  return new Date(Date.UTC(year, month + 1, 0)).toISOString().slice(0, 10);
 }
 
 /**
@@ -139,92 +162,145 @@ export function approveLoan(
   opts: { amount: number; months: number; interestRate: number; firstDeduction?: string; note: string },
 ): void {
   const conn = db();
-  const loan = conn.prepare(`SELECT * FROM loans WHERE id = ?`).get(loanId) as Loan | undefined;
-  if (!loan) throw new Error("Loan request not found.");
-  if (loan.status !== "PENDING") throw new Error("That request has already been decided.");
-
-  const q = quote(opts.amount, opts.months, opts.interestRate);
-  const start = opts.firstDeduction || defaultFirstDeduction();
-
+  const approvalDate = businessToday();
   conn.transaction(() => {
-    conn
+    const loan = conn.prepare(`SELECT * FROM loans WHERE id = ?`).get(loanId) as Loan | undefined;
+    if (!loan) throw new Error("Loan request not found.");
+    if (loan.status !== "PENDING") throw new Error("That request has already been decided.");
+    if (loan.user_id === approverId) throw new Error("You cannot decide your own loan request.");
+    if (!isMoney(opts.amount) || !Number.isSafeInteger(opts.months) || opts.months < 1 || opts.months > 36 ||
+        !Number.isFinite(opts.interestRate) || opts.interestRate < 0 || opts.interestRate > 100) {
+      throw new Error("The approval terms are invalid.");
+    }
+    if (loan.kind === "SALARY_ADVANCE" && opts.months !== 1) {
+      throw new Error("A salary advance must be recovered in one deduction.");
+    }
+    const salary = conn.prepare(`SELECT basic_salary FROM users WHERE id = ?`).get(loan.user_id) as
+      | { basic_salary: number | null }
+      | undefined;
+    if (!salary || !Number.isFinite(salary.basic_salary) || (salary.basic_salary ?? 0) <= 0) {
+      throw new Error("A valid basic salary is required before this request can be approved.");
+    }
+    const q = quote(opts.amount, opts.months, opts.interestRate);
+    const start = opts.firstDeduction || defaultFirstDeduction(approvalDate);
+    if (!isCalendarDate(start) || start < approvalDate) {
+      throw new Error("The first deduction date must be valid and cannot be before today.");
+    }
+    const update = conn
       .prepare(
         `UPDATE loans SET
            amount_approved = ?, repayment_months = ?, interest_rate = ?,
            monthly_instalment = ?, total_repayable = ?, first_deduction_date = ?,
            status = 'ACTIVE', decided_by = ?, decided_at = datetime('now'), decision_note = ?
-         WHERE id = ?`,
+         WHERE id = ? AND status = 'PENDING'`,
       )
-      .run(round2(opts.amount), q.term, opts.interestRate, q.instalment, q.total, start, approverId, opts.note, loanId);
+      .run(toCents(opts.amount) / 100, q.term, opts.interestRate, q.instalment, q.total, start, approverId, opts.note.trim(), loanId);
+    if (update.changes !== 1) throw new Error("That request has already been decided.");
 
     const insert = conn.prepare(
       `INSERT INTO loan_repayments (loan_id, instalment_no, due_date, amount_due) VALUES (?, ?, ?, ?)`,
     );
-    const first = fromISO(start);
+    const [firstYear, firstMonth] = start.split("-").map(Number);
     for (let i = 0; i < q.term; i++) {
       // Each deduction falls on the last day of its month, matching payroll.
-      const due = toISO(new Date(first.getFullYear(), first.getMonth() + i + 1, 0));
+      const due = new Date(Date.UTC(firstYear, firstMonth + i, 0)).toISOString().slice(0, 10);
       insert.run(loanId, i + 1, due, i === q.term - 1 ? q.finalInstalment : q.instalment);
     }
-  })();
-
-  audit(approverId, "LOAN_APPROVED", "loans", loanId, `${loan.reference}, ${opts.amount} over ${q.term} month(s)`);
+    audit(approverId, "LOAN_APPROVED", "loans", loanId, `${loan.reference}, ${opts.amount} over ${q.term} month(s)`);
+  }).immediate();
 }
 
 export function declineLoan(loanId: number, approverId: number, note: string): void {
-  const loan = db().prepare(`SELECT * FROM loans WHERE id = ?`).get(loanId) as Loan | undefined;
-  if (!loan) throw new Error("Loan request not found.");
-  if (loan.status !== "PENDING") throw new Error("That request has already been decided.");
-
-  db()
-    .prepare(
+  const conn = db();
+  conn.transaction(() => {
+    const loan = conn.prepare(`SELECT * FROM loans WHERE id = ?`).get(loanId) as Loan | undefined;
+    if (!loan) throw new Error("Loan request not found.");
+    if (loan.status !== "PENDING") throw new Error("That request has already been decided.");
+    if (loan.user_id === approverId) throw new Error("You cannot decide your own loan request.");
+    if (!note.trim()) throw new Error("Give a reason when declining the request.");
+    const update = conn.prepare(
       `UPDATE loans SET status = 'DECLINED', decided_by = ?, decided_at = datetime('now'), decision_note = ?
-       WHERE id = ?`,
-    )
-    .run(approverId, note, loanId);
-
-  audit(approverId, "LOAN_DECLINED", "loans", loanId, loan.reference);
+       WHERE id = ? AND status = 'PENDING'`,
+    ).run(approverId, note.trim(), loanId);
+    if (update.changes !== 1) throw new Error("That request has already been decided.");
+    audit(approverId, "LOAN_DECLINED", "loans", loanId, loan.reference);
+  }).immediate();
 }
 
-export function cancelLoan(loanId: number, actorId: number): void {
-  const loan = db().prepare(`SELECT * FROM loans WHERE id = ?`).get(loanId) as Loan | undefined;
-  if (!loan || loan.status !== "PENDING") return;
-  db().prepare(`UPDATE loans SET status = 'CANCELLED' WHERE id = ?`).run(loanId);
-  audit(actorId, "LOAN_CANCELLED", "loans", loanId, loan.reference);
+export function cancelLoan(loanId: number, actorId: number): boolean {
+  const conn = db();
+  return conn.transaction(() => {
+    const loan = conn.prepare(`SELECT * FROM loans WHERE id = ?`).get(loanId) as Loan | undefined;
+    if (!loan || loan.status !== "PENDING") return false;
+    const update = conn.prepare(`UPDATE loans SET status = 'CANCELLED' WHERE id = ? AND status = 'PENDING'`).run(loanId);
+    if (update.changes !== 1) return false;
+    audit(actorId, "LOAN_CANCELLED", "loans", loanId, loan.reference);
+    return true;
+  }).immediate();
 }
 
 /** Marks an instalment recovered, and settles the loan once nothing is left. */
-export function recordRepayment(repaymentId: number, actorId: number, amount: number, note: string): void {
+export function recordRepayment(
+  repaymentId: number,
+  actorId: number,
+  amount: number,
+  note: string,
+  operationId: string = randomUUID(),
+): { replayed: boolean } {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(operationId)) {
+    throw new Error("The repayment submission could not be verified. Refresh and try again.");
+  }
+  if (!Number.isFinite(amount) || amount <= 0 ||
+      Math.abs(amount * 100 - Math.round(amount * 100)) >= 1e-7) {
+    throw new Error("Enter a valid repayment amount in whole cents.");
+  }
   const conn = db();
-  const row = conn.prepare(`SELECT * FROM loan_repayments WHERE id = ?`).get(repaymentId) as
-    | LoanRepayment
-    | undefined;
-  if (!row) throw new Error("Instalment not found.");
+  return conn.transaction(() => {
+    const tokenPattern = `operation:${operationId};%`;
+    const prior = conn.prepare(
+      `SELECT id FROM audit_log WHERE action = 'LOAN_REPAYMENT' AND actor_id = ?
+       AND entity_id = ? AND detail LIKE ? LIMIT 1`,
+    ).get(actorId, String(repaymentId), tokenPattern);
+    if (prior) return { replayed: true };
+    const reused = conn.prepare(
+      `SELECT id FROM audit_log WHERE action = 'LOAN_REPAYMENT' AND detail LIKE ? LIMIT 1`,
+    ).get(tokenPattern);
+    if (reused) throw new Error("That repayment submission key has already been used.");
 
-  const paid = round2(row.amount_paid + amount);
-  const status = paid >= row.amount_due - 0.01 ? "PAID" : paid > 0 ? "PARTIAL" : "SCHEDULED";
+    const row = conn.prepare(`SELECT * FROM loan_repayments WHERE id = ?`).get(repaymentId) as
+      | LoanRepayment
+      | undefined;
+    if (!row) throw new Error("Instalment not found.");
+    const loan = conn.prepare(`SELECT status FROM loans WHERE id = ?`).get(row.loan_id) as { status: string } | undefined;
+    if (!loan || loan.status !== "ACTIVE") throw new Error("This loan cannot accept another repayment.");
+    if (row.status === "PAID" || row.status === "WAIVED") throw new Error("This instalment is already closed.");
 
-  conn.transaction(() => {
-    conn
-      .prepare(
-        `UPDATE loan_repayments SET amount_paid = ?, status = ?, paid_at = datetime('now'), note = ?, recorded_by = ?
-         WHERE id = ?`,
-      )
-      .run(paid, status, note, actorId, repaymentId);
+    const dueCents = toCents(row.amount_due);
+    const paidCents = toCents(row.amount_paid);
+    const amountCents = toCents(amount);
+    const remainingCents = dueCents - paidCents;
+    if (remainingCents <= 0) throw new Error("This instalment has no payable balance.");
+    if (amountCents > remainingCents) throw new Error("The repayment cannot exceed the remaining instalment balance.");
+    const nextPaidCents = paidCents + amountCents;
+    const status = nextPaidCents === dueCents ? "PAID" : "PARTIAL";
+    const update = conn.prepare(
+      `UPDATE loan_repayments SET amount_paid = ?, status = ?, paid_at = datetime('now'), note = ?, recorded_by = ?
+       WHERE id = ? AND amount_paid = ? AND status NOT IN ('PAID', 'WAIVED')`,
+    ).run(nextPaidCents / 100, status, note.trim(), actorId, repaymentId, row.amount_paid);
+    if (update.changes !== 1) throw new Error("The instalment changed during this repayment. Refresh and try again.");
 
-    const outstanding = (conn
-      .prepare(
-        `SELECT COUNT(*) AS n FROM loan_repayments
-         WHERE loan_id = ? AND status NOT IN ('PAID', 'WAIVED')`,
-      )
-      .get(row.loan_id) as { n: number }).n;
-
-    if (outstanding === 0) {
-      conn.prepare(`UPDATE loans SET status = 'SETTLED' WHERE id = ?`).run(row.loan_id);
+    const payableCents = Math.round(((conn.prepare(
+      `SELECT COALESCE(SUM(amount_due - amount_paid), 0) AS remaining
+       FROM loan_repayments WHERE loan_id = ? AND status NOT IN ('PAID', 'WAIVED')`,
+    ).get(row.loan_id) as { remaining: number }).remaining) * 100);
+    if (payableCents === 0) {
+      conn.prepare(`UPDATE loans SET status = 'SETTLED' WHERE id = ? AND status = 'ACTIVE'`).run(row.loan_id);
     }
-  })();
 
-  audit(actorId, "LOAN_REPAYMENT", "loan_repayments", repaymentId, `${amount}`);
+    audit(actorId, "LOAN_REPAYMENT", "loan_repayments", repaymentId,
+      `operation:${operationId}; amount:${(amountCents / 100).toFixed(2)}`);
+    return { replayed: false };
+  }).immediate();
 }
 
 export interface LoanView extends Loan {
@@ -242,8 +318,8 @@ const LOAN_VIEW_SQL = `
   SELECT l.*, u.first_name, u.last_name, u.employee_number, u.department, u.basic_salary,
          d.first_name || ' ' || d.last_name AS decided_by_name,
          COALESCE((SELECT SUM(amount_paid) FROM loan_repayments r WHERE r.loan_id = l.id), 0) AS paid_to_date,
-         ROUND(COALESCE(l.total_repayable, 0)
-               - COALESCE((SELECT SUM(amount_paid) FROM loan_repayments r WHERE r.loan_id = l.id), 0), 2) AS outstanding
+         ROUND(COALESCE((SELECT SUM(r.amount_due - r.amount_paid) FROM loan_repayments r
+               WHERE r.loan_id = l.id AND r.status NOT IN ('PAID', 'WAIVED')), 0), 2) AS outstanding
   FROM loans l
   JOIN users u ON u.id = l.user_id
   LEFT JOIN users d ON d.id = l.decided_by
@@ -288,7 +364,7 @@ export function pendingLoanCount(): number {
  */
 export function deductionSchedule(year: number, month: number) {
   const from = `${year}-${String(month).padStart(2, "0")}-01`;
-  const to = addDays(toISO(new Date(year, month, 1)), -1);
+  const to = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
   return db()
     .prepare(
       `SELECT r.*, l.reference, l.kind, u.id AS user_id, u.first_name, u.last_name, u.employee_number

@@ -12,7 +12,7 @@ export const metadata = { title: "Loans and advances · Avemel" };
 export default async function StaffLoansPage({
   searchParams,
 }: {
-  searchParams: Promise<{ submitted?: string; withdrawn?: string }>;
+  searchParams: Promise<{ submitted?: string; withdrawn?: string; withdrawal?: string }>;
 }) {
   const user = await requireUser();
   const params = await searchParams;
@@ -37,6 +37,7 @@ export default async function StaffLoansPage({
         </Alert>
       ) : null}
       {params.withdrawn ? <Alert tone="success">Your request has been withdrawn.</Alert> : null}
+      {params.withdrawal === "unchanged" ? <Alert tone="warn">That request was already decided and has not been withdrawn.</Alert> : null}
 
       {mine.length === 0 ? (
         <Card>

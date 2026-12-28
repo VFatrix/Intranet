@@ -7,7 +7,9 @@ import { approveLoan, cancelLoan, declineLoan, loanById, recordRepayment } from 
 export async function decideLoan(_prev: { error?: string }, formData: FormData) {
   const manager = await requireManager();
 
-  const id = Number(formData.get("id"));
+  const rawId = formData.get("id");
+  const id = typeof rawId === "string" ? Number(rawId) : NaN;
+  if (!Number.isSafeInteger(id) || id <= 0) return { error: "That request no longer exists." };
   const decision = String(formData.get("decision") ?? "");
   const note = String(formData.get("note") ?? "").trim();
 
@@ -21,21 +23,31 @@ export async function decideLoan(_prev: { error?: string }, formData: FormData) 
 
   try {
     if (decision === "approve") {
-      const amount = Number(formData.get("amount"));
-      const months = Number(formData.get("months"));
-      const interestRate = Number(formData.get("interestRate")) || 0;
-      const firstDeduction = String(formData.get("firstDeduction") ?? "");
+      const rawAmount = formData.get("amount");
+      const rawMonths = formData.get("months");
+      const rawInterest = formData.get("interestRate");
+      const amount = typeof rawAmount === "string" ? Number(rawAmount) : NaN;
+      const months = typeof rawMonths === "string" ? Number(rawMonths) : NaN;
+      const interestRate = rawInterest === null || rawInterest === "" ? 0 : typeof rawInterest === "string" ? Number(rawInterest) : NaN;
+      const rawFirstDeduction = formData.get("firstDeduction");
+      const firstDeduction = typeof rawFirstDeduction === "string" ? rawFirstDeduction : "";
+      if (rawFirstDeduction !== null && typeof rawFirstDeduction !== "string") {
+        return { error: "Enter a valid first deduction date." };
+      }
 
-      if (!(amount > 0)) return { error: "Enter the amount you are approving." };
-      if (!(months >= 1)) return { error: "Enter how many months it is repaid over." };
-      if (interestRate < 0 || interestRate > 100) return { error: "The interest rate looks wrong." };
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000 || Math.abs(amount * 100 - Math.round(amount * 100)) >= 1e-7) {
+        return { error: "Enter a valid amount in whole cents, up to R1,000,000." };
+      }
+      if (!Number.isSafeInteger(months) || months < 1 || months > 36) return { error: "Enter a whole repayment term from 1 to 36 months." };
+      if (!Number.isFinite(interestRate) || interestRate < 0 || interestRate > 100) return { error: "The interest rate looks wrong." };
+      if (loan.kind === "SALARY_ADVANCE" && months !== 1) return { error: "A salary advance must be recovered in one deduction." };
 
       approveLoan(id, manager.id, { amount, months, interestRate, firstDeduction, note });
     } else if (decision === "decline") {
       if (!note) return { error: "Give a reason when declining, so the employee knows why." };
       declineLoan(id, manager.id, note);
     } else if (decision === "cancel") {
-      cancelLoan(id, manager.id);
+      if (!cancelLoan(id, manager.id)) return { error: "That request has already been decided." };
     } else {
       return { error: "Unknown decision." };
     }
@@ -51,12 +63,19 @@ export async function decideLoan(_prev: { error?: string }, formData: FormData) 
 
 export async function markRepaymentPaid(formData: FormData) {
   const manager = await requireManager();
-  const repaymentId = Number(formData.get("repaymentId"));
-  const amount = Number(formData.get("amount"));
-  if (!repaymentId || !(amount > 0)) return;
+  const rawRepaymentId = formData.get("repaymentId");
+  const rawLoanId = formData.get("loanId");
+  const rawAmount = formData.get("amount");
+  const rawOperationId = formData.get("operationId");
+  const repaymentId = typeof rawRepaymentId === "string" ? Number(rawRepaymentId) : NaN;
+  const loanId = typeof rawLoanId === "string" ? Number(rawLoanId) : NaN;
+  const amount = typeof rawAmount === "string" ? Number(rawAmount) : NaN;
+  if (!Number.isSafeInteger(repaymentId) || repaymentId <= 0 || !Number.isSafeInteger(loanId) || loanId <= 0 ||
+      !Number.isFinite(amount) || amount <= 0 || typeof rawOperationId !== "string") return;
 
-  recordRepayment(repaymentId, manager.id, amount, String(formData.get("note") ?? "Recovered on payroll"));
+  recordRepayment(repaymentId, manager.id, amount,
+    String(formData.get("note") ?? "Recovered on payroll"), rawOperationId);
 
-  revalidatePath(`/admin/loans/${formData.get("loanId")}`);
+  revalidatePath(`/admin/loans/${loanId}`);
   revalidatePath("/admin/loans");
 }
