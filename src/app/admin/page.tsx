@@ -1,8 +1,9 @@
 import Link from "next/link";
 import { requireManager } from "@/lib/auth";
+import { canViewConfidentialEmployeeData } from "@/lib/permissions";
 import { dailySummary, unmarkedStaff, attendanceForDate } from "@/lib/attendance";
 import { leaveRequests, outstandingAccrualPeriods, pendingLeaveCount, whoIsOnLeaveToday } from "@/lib/leave";
-import { loans, pendingLoanCount } from "@/lib/loans";
+import { loans } from "@/lib/loans";
 import { complianceAlerts, headcount } from "@/lib/users";
 import { upcomingCelebrations, calendarEntries } from "@/lib/calendar";
 import { activeWarnings } from "@/lib/documents";
@@ -17,26 +18,29 @@ export const dynamic = "force-dynamic";
 export const metadata = { title: "Back office · Avemel" };
 
 export default async function AdminDashboard() {
-  const user = await requireManager();
+ const user = await requireManager();
+const canViewConfidential = canViewConfidentialEmployeeData(user.role);
   const t = today();
   const summary = dailySummary(t);
   const unmarked = unmarkedStaff(t);
   const onLeave = whoIsOnLeaveToday();
   const pendingLeave = leaveRequests({ status: "PENDING" }).slice(0, 6);
-  const pendingLoans = loans({ status: "PENDING" });
+const pendingLoans = canViewConfidential ? loans({ status: "PENDING" }) : [];
   const people = headcount();
-  const alerts = complianceAlerts(45);
+  const alerts = canViewConfidential ? complianceAlerts(45) : [];
   const celebrations = upcomingCelebrations(14);
   const outstanding = outstandingAccrualPeriods();
   const flagged = locationTrackingEnabled()
     ? attendanceForDate(t).filter((r) => r.clock_in_in_fence === 0)
     : [];
-  const warnings = activeWarnings();
+  const warnings = canViewConfidential ? activeWarnings() : [];
   const events = calendarEntries(t, addDays(t, 14), { includeLeave: false, includeBirthdays: false });
-  const takeOnWaiting = awaitingVerificationCount();
-  const newStarters = pendingRegistrationCount();
-  const takeOnMissing = takeOnQueue().filter((q) => q.status === "NOT_STARTED").length;
-  const licences = expiringLicences(60);
+  const takeOnWaiting = canViewConfidential ? awaitingVerificationCount() : 0;
+const newStarters = canViewConfidential ? pendingRegistrationCount() : 0;
+const takeOnMissing = canViewConfidential
+  ? takeOnQueue().filter((q) => q.status === "NOT_STARTED").length
+  : 0;
+const licences = canViewConfidential ? expiringLicences(60) : [];
 
   return (
     <div className="space-y-5">
@@ -62,7 +66,9 @@ export default async function AdminDashboard() {
       ) : null}
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatTile label="On site today" value={summary.present} hint={`${summary.remote} remote`} tone="good" href="/admin/attendance" />
+        <StatTile label="On site today" value={summary.present}
+         hint={`${summary.remote} remote`} tone="good"
+          href="/admin/attendance" />
         <StatTile
           label="Not yet marked"
           value={summary.unmarked}
@@ -76,12 +82,14 @@ export default async function AdminDashboard() {
           tone={pendingLeaveCount() > 0 ? "warn" : "good"}
           href="/admin/leave"
         />
-        <StatTile
-          label="Loans to decide"
-          value={pendingLoanCount()}
-          tone={pendingLoanCount() > 0 ? "warn" : "good"}
-          href="/admin/loans"
-        />
+       {canViewConfidential ? (
+  <StatTile
+    label="Loans to decide"
+    value={pendingLoans.length}
+    tone={pendingLoans.length > 0 ? "warn" : "good"}
+    href="/admin/loans"
+  />
+) : null}
       </div>
 
       {newStarters > 0 || takeOnWaiting > 0 || licences.length > 0 ? (
