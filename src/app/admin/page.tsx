@@ -32,7 +32,7 @@ export default async function AdminDashboard() {
   const flagged = locationTrackingEnabled()
     ? attendanceForDate(attendanceDate).filter((r) => r.clock_in_in_fence === 0)
     : [];
-  const warnings = activeWarnings();
+  const warnings = activeWarnings(user);
   const events = calendarEntries(calendarDate, addDays(calendarDate, 14), { includeLeave: false, includeBirthdays: false });
   const takeOnWaiting = awaitingVerificationCount();
   const newStarters = pendingRegistrationCount();

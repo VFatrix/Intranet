@@ -22,7 +22,7 @@ export function AttachDocument({ requestId }: { requestId: number }) {
         type="file"
         name="file"
         required
-        accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.heic,.webp"
+        accept=".pdf,.docx,.jpg,.jpeg,.png,.heic,.webp"
         className="w-full rounded-lg border border-dashed border-ink-300 bg-ink-50 px-3 py-4 text-sm text-ink-600 file:mr-3 file:rounded-md file:border-0 file:bg-brand-700 file:px-3 file:py-1.5 file:text-sm file:font-semibold file:text-white"
       />
       <button type="submit" className="btn-secondary w-full" disabled={pending}>

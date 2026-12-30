@@ -6,8 +6,7 @@ import { CATEGORY_LABELS, documentsFor, formatBytes } from "@/lib/documents";
 import { formatDateTime, MONTH_NAMES } from "@/lib/dates";
 import { Card, EmptyState, PageHeader } from "@/components/ui";
 import { IconDownload } from "@/components/icons";
-import { FileDocumentForm } from "./file-form";
-import { removeDocument } from "../../actions";
+import { DeleteDocumentForm, FileDocumentForm } from "./file-form";
 
 export const dynamic = "force-dynamic";
 
@@ -17,8 +16,9 @@ export default async function StaffDocumentsAdminPage({ params }: { params: Prom
 
   const person = userById(Number(id));
   if (!person) notFound();
+  if (viewer.role !== "ADMIN" && person.id !== viewer.id) notFound();
 
-  const docs = documentsFor(person.id);
+  const docs = documentsFor(person.id, viewer);
   const name = `${person.first_name} ${person.last_name}`;
 
   return (
@@ -84,13 +84,7 @@ export default async function StaffDocumentsAdminPage({ params }: { params: Prom
                       Open
                     </a>
                     {viewer.role === "ADMIN" ? (
-                      <form action={removeDocument}>
-                        <input type="hidden" name="documentId" value={doc.id} />
-                        <input type="hidden" name="userId" value={person.id} />
-                        <button type="submit" className="text-xs font-semibold text-red-600 hover:underline">
-                          Delete
-                        </button>
-                      </form>
+                      <DeleteDocumentForm documentId={doc.id} />
                     ) : null}
                   </div>
                 </div>

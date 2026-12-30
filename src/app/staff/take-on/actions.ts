@@ -17,6 +17,7 @@ export async function submitTakeOn(_prev: SaveResult, formData: FormData): Promi
   if (result.errors.length > 0) return result;
 
   // Attach an ID copy, licence or signed paper form if one was chosen.
+  const attachmentWarnings: string[] = [];
   for (const [field, category, title] of [
     ["id_copy", "ID_DOCUMENT", "Copy of identity document"],
     ["licence_copy", "CERTIFICATE", "Copy of driving licence"],
@@ -24,19 +25,24 @@ export async function submitTakeOn(_prev: SaveResult, formData: FormData): Promi
   ] as const) {
     const file = formData.get(field);
     if (file instanceof File && file.size > 0) {
-      await saveDocument({
-        userId: user.id,
-        category,
-        title,
-        file,
-        uploadedBy: user.id,
-        requiresAcknowledgement: false,
-      });
+      try {
+        const saved = await saveDocument({
+          userId: user.id,
+          category,
+          title,
+          file,
+          uploadedBy: user.id,
+          requiresAcknowledgement: false,
+        });
+        if ("error" in saved) attachmentWarnings.push(`${title}: ${saved.error}`);
+      } catch {
+        attachmentWarnings.push(`${title}: the upload could not be confirmed.`);
+      }
     }
   }
 
   revalidatePath("/staff/take-on");
   revalidatePath("/staff");
   revalidatePath("/admin/take-on");
-  return result;
+  return attachmentWarnings.length ? { ...result, attachmentWarnings } : result;
 }

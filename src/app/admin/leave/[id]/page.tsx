@@ -22,7 +22,8 @@ export default async function AdminLeaveDetail({ params }: { params: Promise<{ i
   const employee = userById(request.user_id);
   const type = leaveType(request.leave_type_id);
   const balance = balanceFor(request.user_id, request.leave_type_id);
-  const attachments = documentsForLeaveRequest(request.id);
+  const canViewAttachments = manager.role === "ADMIN" || request.user_id === manager.id;
+  const attachments = canViewAttachments ? documentsForLeaveRequest(request.id, manager) : [];
   const stats = attendanceStats(request.user_id, 90);
 
   // Anyone else off over the same dates — the clash check a manager needs.
@@ -54,7 +55,7 @@ export default async function AdminLeaveDetail({ params }: { params: Promise<{ i
         </Alert>
       ) : null}
 
-      {needsDocument && attachments.length === 0 ? (
+      {canViewAttachments && needsDocument && attachments.length === 0 ? (
         <Alert tone="warn">
           {type?.code === "SICK"
             ? "This is more than two consecutive days of sick leave and no medical certificate has been attached."
@@ -84,7 +85,7 @@ export default async function AdminLeaveDetail({ params }: { params: Promise<{ i
             </dl>
           </Card>
 
-          <Card title={`Supporting documents (${attachments.length})`} padded={false}>
+          {canViewAttachments ? <Card title={`Supporting documents (${attachments.length})`} padded={false}>
             {attachments.length === 0 ? (
               <p className="px-4 py-4 text-sm text-ink-500">Nothing attached.</p>
             ) : (
@@ -110,7 +111,7 @@ export default async function AdminLeaveDetail({ params }: { params: Promise<{ i
                 ))}
               </ul>
             )}
-          </Card>
+          </Card> : null}
 
           {overlapping.length > 0 ? (
             <Card title={`Also away over these dates (${overlapping.length})`} padded={false}>

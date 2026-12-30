@@ -31,6 +31,12 @@ export function TakeOnForm({ name, details }: { name: string; details: Record<st
     <form action={action} className="space-y-5">
       <ErrorList errors={state.errors} />
 
+      {state.attachmentWarnings?.length ? (
+        <Alert tone="warn">
+          Your take-on information was saved, but these attachments could not be confirmed: {state.attachmentWarnings.join(" ")}
+        </Alert>
+      ) : null}
+
       {state.status === "DRAFT" ? (
         <Alert tone="success">Saved. You can come back and finish this whenever you like.</Alert>
       ) : null}

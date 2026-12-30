@@ -44,12 +44,13 @@ const personLoans = canViewConfidential
   ? loans({ userId: person.id })
   : [];
 
-const docs = canViewConfidential
-  ? documentsFor(person.id)
-  : [];
+ const canViewOwnVisibleDocuments = person.id === viewer.id;
+ const docs = canViewConfidential || canViewOwnVisibleDocuments
+   ? documentsFor(person.id, viewer)
+   : [];
 
 const warnings = canViewConfidential
-  ? activeWarnings(person.id)
+  ? activeWarnings(viewer, person.id)
   : [];
 
 const ledger = ledgerFor(person.id).slice(0, 25);
@@ -71,7 +72,7 @@ const takeOnProgress = completeness(details);
 
   ...(canViewConfidential
     ? [
-        { key: "documents", label: "Documents" },
+        ...(canViewConfidential || canViewOwnVisibleDocuments ? [{ key: "documents", label: "Documents" }] : []),
         {
           key: "take-on",
           label:
@@ -94,9 +95,9 @@ const takeOnProgress = completeness(details);
         subtitle={`${person.employee_number} · ${person.job_title || "No job title"}${person.department ? ` · ${person.department}` : ""}`}
         action={
           <div className="flex items-center gap-2">
-            <Link href={`/admin/staff/${person.id}/documents`} className="btn-secondary">
-              File a document
-            </Link>
+            {canViewConfidential || canViewOwnVisibleDocuments ? (
+              <Link href={`/admin/staff/${person.id}/documents`} className="btn-secondary">Documents</Link>
+            ) : null}
             <Link href="/admin/staff" className="btn-secondary">
               Back
             </Link>

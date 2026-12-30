@@ -7,7 +7,7 @@ import {
   createStaff, initialPassword, setPassword, updateStaff, validateStaff,
   type StaffInput,
 } from "@/lib/users";
-import { deleteDocument, saveDocument } from "@/lib/documents";
+import { CATEGORY_LABELS, deleteDocument, saveDocument } from "@/lib/documents";
 import { recordLeaveAdjustment } from "@/lib/leave";
 import type { DocumentCategory } from "@/lib/types";
 
@@ -125,30 +125,36 @@ export async function fileDocument(_prev: { error?: string; ok?: string }, formD
   const category = String(formData.get("category") ?? "OTHER") as DocumentCategory;
   const file = formData.get("file");
 
+  if (!Number.isSafeInteger(userId) || userId <= 0) return { error: "Choose a valid employee record." };
+  if (!Object.hasOwn(CATEGORY_LABELS, category)) return { error: "Choose a valid document category." };
   if (!(file instanceof File) || file.size === 0) return { error: "Choose a file to upload." };
 
   const periodYear = Number(formData.get("periodYear")) || null;
   const periodMonth = Number(formData.get("periodMonth")) || null;
 
-  if (category === "PAYSLIP" && (!periodYear || !periodMonth)) {
+  if (category === "PAYSLIP" && (!Number.isInteger(periodYear) || !Number.isInteger(periodMonth) || periodMonth! < 1 || periodMonth! > 12)) {
     return { error: "A payslip needs the month and year it covers." };
   }
 
-  const saved = await saveDocument({
-    userId,
-    category,
-    title: String(formData.get("title") ?? ""),
-    file,
-    periodYear,
-    periodMonth,
-    // Disciplinary papers stay in the back office; everything else the
-    // employee is entitled to see on their own documents page.
-    staffVisible: formData.get("staffVisible") === "on",
-    requiresAcknowledgement: formData.get("requiresAcknowledgement") === "on",
-    notes: String(formData.get("notes") ?? ""),
-    validUntil: String(formData.get("validUntil") ?? "") || null,
-    uploadedBy: manager.id,
-  });
+  let saved: Awaited<ReturnType<typeof saveDocument>>;
+  try {
+    saved = await saveDocument({
+      userId,
+      category,
+      title: String(formData.get("title") ?? ""),
+      file,
+      periodYear,
+      periodMonth,
+      staffVisible: formData.get("staffVisible") === "on",
+      requiresAcknowledgement: formData.get("requiresAcknowledgement") === "on",
+      notes: String(formData.get("notes") ?? ""),
+      validUntil: String(formData.get("validUntil") ?? "") || null,
+      uploadedBy: manager.id,
+    });
+  } catch (error) {
+    console.error("Document upload did not complete cleanly", error);
+    return { error: "The upload could not be confirmed. Contact an administrator before retrying." };
+  }
 
   if ("error" in saved) return { error: saved.error };
 
@@ -158,15 +164,27 @@ export async function fileDocument(_prev: { error?: string; ok?: string }, formD
   return { ok: "Filed against the employee's record." };
 }
 
-export async function removeDocument(formData: FormData) {
+export async function removeDocument(_prev: { error?: string; ok?: string }, formData: FormData) {
   const admin = await requireAdmin();
   const id = Number(formData.get("documentId"));
-  const userId = Number(formData.get("userId"));
+  if (!Number.isSafeInteger(id) || id <= 0) return { error: "Choose a valid document." };
 
-  deleteDocument(admin.id, id);
+  let result: ReturnType<typeof deleteDocument>;
+  try {
+    result = deleteDocument(admin.id, id);
+  } catch (error) {
+    console.error("Document deletion did not complete cleanly", error);
+    return { error: "The deletion could not be confirmed. The existing document record was retained; contact an administrator." };
+  }
+  if (!result.deleted) return { error: "That document was not found." };
 
-  revalidatePath(`/admin/staff/${userId}/documents`);
+  revalidatePath("/admin/staff");
   revalidatePath("/admin/documents");
+  return {
+    ok: result.cleanupPending
+      ? "Document access was removed and audited. Secure file cleanup is pending and will retry on the next document operation."
+      : "Document deleted.",
+  };
 }
 
 /** Adjust a leave balance by hand, with the reason recorded on the ledger. */

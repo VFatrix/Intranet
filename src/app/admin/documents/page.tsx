@@ -34,11 +34,20 @@ export default async function HrDocumentsPage({
 }: {
   searchParams: Promise<{ category?: string }>;
 }) {
-  await requireManager();
+  const viewer = await requireManager();
   const { category = "ALL" } = await searchParams;
 
-  const where = category === "ALL" ? "" : "WHERE d.category = ?";
-  const params = category === "ALL" ? [] : [category];
+  const predicates: string[] = [];
+  const params: unknown[] = [];
+  if (category !== "ALL") {
+    predicates.push("d.category = ?");
+    params.push(category);
+  }
+  if (viewer.role !== "ADMIN") {
+    predicates.push("d.user_id = ?", "d.staff_visible = 1");
+    params.push(viewer.id);
+  }
+  const where = predicates.length ? `WHERE ${predicates.join(" AND ")}` : "";
 
   const docs = db()
     .prepare(
@@ -53,16 +62,17 @@ export default async function HrDocumentsPage({
     )
     .all(...params) as Row[];
 
-  const warnings = activeWarnings();
+  const warnings = activeWarnings(viewer);
 
   const awaitingAck = db()
     .prepare(
       `SELECT d.*, u.first_name, u.last_name, u.employee_number, '' AS uploaded_by_name
        FROM documents d JOIN users u ON u.id = d.user_id
        WHERE d.requires_acknowledgement = 1 AND d.acknowledged_at IS NULL
+         ${viewer.role === "ADMIN" ? "" : "AND d.user_id = ? AND d.staff_visible = 1"}
        ORDER BY d.uploaded_at DESC`,
     )
-    .all() as Row[];
+    .all(...(viewer.role === "ADMIN" ? [] : [viewer.id])) as Row[];
 
   // Staff with no contract on file — the compliance gap worth chasing.
   const missingContracts = db()
@@ -70,16 +80,18 @@ export default async function HrDocumentsPage({
       `SELECT u.id, u.first_name, u.last_name, u.employee_number, u.start_date
        FROM users u
        WHERE u.status != 'TERMINATED'
-         AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.user_id = u.id AND d.category = 'CONTRACT')
+         ${viewer.role === "ADMIN" ? "" : "AND u.id = ?"}
+         AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.user_id = u.id AND d.category = 'CONTRACT'
+           ${viewer.role === "ADMIN" ? "" : "AND d.staff_visible = 1"})
        ORDER BY u.start_date`,
     )
-    .all() as { id: number; first_name: string; last_name: string; employee_number: string; start_date: string }[];
+    .all(...(viewer.role === "ADMIN" ? [] : [viewer.id])) as { id: number; first_name: string; last_name: string; employee_number: string; start_date: string }[];
 
   return (
     <div className="space-y-5">
       <PageHeader
-        title="HR documents"
-        subtitle="Every document filed against an employee, across both divisions."
+        title={viewer.role === "ADMIN" ? "HR documents" : "My documents"}
+        subtitle={viewer.role === "ADMIN" ? "Every document filed against an employee, across both divisions." : "Your staff-visible documents."}
       />
 
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">

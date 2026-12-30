@@ -1,7 +1,7 @@
 "use client";
 
 import { useActionState, useState } from "react";
-import { fileDocument } from "../../actions";
+import { fileDocument, removeDocument } from "../../actions";
 import { Alert, Card } from "@/components/ui";
 
 const CATEGORIES = [
@@ -139,7 +139,7 @@ export function FileDocumentForm({ userId, name }: { userId: number; name: strin
             type="file"
             name="file"
             required
-            accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.heic,.webp"
+            accept=".pdf,.docx,.xlsx,.jpg,.jpeg,.png,.heic,.webp"
             className="w-full rounded-lg border border-dashed border-ink-300 bg-ink-50 px-3 py-4 text-sm text-ink-600 file:mr-3 file:rounded-md file:border-0 file:bg-brand-700 file:px-3 file:py-1.5 file:text-sm file:font-semibold file:text-white"
           />
           <p className="mt-1 text-xs text-ink-500">PDF, Word, Excel or an image, up to 10 MB.</p>
@@ -185,5 +185,19 @@ export function FileDocumentForm({ userId, name }: { userId: number; name: strin
         </button>
       </form>
     </Card>
+  );
+}
+
+export function DeleteDocumentForm({ documentId }: { documentId: number }) {
+  const [state, action, pending] = useActionState(removeDocument, {} as { error?: string; ok?: string });
+  return (
+    <form action={action}>
+      <input type="hidden" name="documentId" value={documentId} />
+      {state.error ? <span className="mr-2 text-xs text-red-600">{state.error}</span> : null}
+      {state.ok ? <span className="mr-2 text-xs text-emerald-700">{state.ok}</span> : null}
+      <button type="submit" disabled={pending} className="text-xs font-semibold text-red-600 hover:underline">
+        {pending ? "Deleting…" : "Delete"}
+      </button>
+    </form>
   );
 }

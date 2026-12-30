@@ -22,7 +22,8 @@ export default async function AdminLoanDetail({ params }: { params: Promise<{ id
 
   const employee = userById(loan.user_id);
   const schedule = repaymentsFor(loan.id);
-  const attachments = documentsFor(loan.user_id).filter((d) => d.loan_id === loan.id);
+  const canViewAttachments = manager.role === "ADMIN" || loan.user_id === manager.id;
+  const attachments = canViewAttachments ? documentsFor(loan.user_id, manager).filter((d) => d.loan_id === loan.id) : [];
   const isOwn = loan.user_id === manager.id;
 
   // What the requested terms would cost, before the manager changes anything.
@@ -89,7 +90,7 @@ export default async function AdminLoanDetail({ params }: { params: Promise<{ id
             ) : null}
           </Card>
 
-          {attachments.length > 0 ? (
+          {canViewAttachments && attachments.length > 0 ? (
             <Card title="Supporting documents" padded={false}>
               <ul className="divide-y divide-ink-100">
                 {attachments.map((doc) => (

@@ -292,7 +292,7 @@ export function LeaveApplicationForm({
           type="file"
           name="attachments"
           multiple
-          accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.heic,.webp"
+          accept=".pdf,.docx,.jpg,.jpeg,.png,.heic,.webp"
           className="mt-3 w-full rounded-lg border border-dashed border-ink-300 bg-ink-50 px-3 py-6 text-sm text-ink-600 file:mr-3 file:rounded-md file:border-0 file:bg-brand-700 file:px-3 file:py-2 file:text-sm file:font-semibold file:text-white"
         />
         <p className="mt-2 text-xs text-ink-500">

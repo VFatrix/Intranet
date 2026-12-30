@@ -157,6 +157,7 @@ export function completeness(details: EmployeeDetails | undefined): {
 export interface SaveResult {
   errors: string[];
   status?: TakeOnStatus;
+  attachmentWarnings?: string[];
 }
 
 /**

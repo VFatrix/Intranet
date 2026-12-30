@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createRequire } from "node:module";
 import net from "node:net";
 import { after, before, describe, it } from "node:test";
 
@@ -31,6 +32,13 @@ process.env.DEMO_MODE = "0";
 
 const { db } = await import("../src/lib/db");
 const { hashPassword } = await import("../src/lib/passwords");
+const testRequire = createRequire(import.meta.url);
+const serverOnlyPath = testRequire.resolve("server-only");
+const serverOnlyModule = new (testRequire("node:module").Module)(serverOnlyPath);
+serverOnlyModule.filename = serverOnlyPath;
+serverOnlyModule.loaded = true;
+testRequire.cache[serverOnlyPath] = serverOnlyModule;
+const { saveDocument } = await import("../src/lib/documents");
 let connection: ReturnType<typeof db>;
 try {
   connection = db();
@@ -175,6 +183,7 @@ function fixtureEnvironment(): NodeJS.ProcessEnv {
     APPDATA: tempDir,
     LOCALAPPDATA: tempDir,
     NODE_ENV: "development",
+    NODE_OPTIONS: "--conditions=react-server",
     NEXT_TELEMETRY_DISABLED: "1",
     HOSTNAME: "127.0.0.1",
     PORT: String(port),
@@ -1140,12 +1149,163 @@ describe("loan HTTP authorization and truthful attachment feedback", { concurren
     assert.equal(response.status, 200);
     const body = await response.text();
     assert.ok(body.includes("Your request was submitted, but the supporting document could not be confirmed"), body);
-    assert.ok(body.includes("Only PDF, Word, Excel and image files can be uploaded."), body);
+    assert.ok(body.includes("Only verified PDF, Word, Excel and image files can be uploaded."), body);
     const loan = connection.prepare("SELECT id, status FROM loans WHERE user_id = ? AND reason = ?")
       .get(staffId, "Synthetic attachment feedback request") as { id: number; status: string } | undefined;
     assert.ok(loan && loan.id > 0);
     assert.equal(loan.status, "PENDING");
     assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM documents WHERE loan_id = ?").get(loan.id)?.n, 0);
+  });
+});
+
+describe("document HTTP authorization and confidential metadata", { concurrency: false }, () => {
+  it("filters document listings and download bytes for Staff, Manager and Admin", async () => {
+    const staffJar = await actualLogin(accounts.staff.email);
+    const managerJar = await actualLogin(accounts.manager.email);
+    const adminJar = await actualLogin(accounts.admin.email);
+    const userId = (role: keyof typeof accounts) => connection.prepare("SELECT id FROM users WHERE employee_number = ?")
+      .get(accounts[role].employee)?.id as number;
+    const staffId = userId("staff");
+    const managerId = userId("manager");
+    const adminId = userId("admin");
+    const upload = (owner: number, actor: number, title: string, visible: boolean) => saveDocument({
+      userId: owner,
+      uploadedBy: actor,
+      category: visible ? "OTHER" : "DISCIPLINARY",
+      title,
+      file: new File(["%PDF-1.7\nSynthetic test file\n%%EOF"], `${title}.pdf`, { type: "application/pdf" }),
+      staffVisible: visible,
+      requiresAcknowledgement: false,
+    });
+    const staffVisible = await upload(staffId, adminId, "Visible synthetic staff file", true);
+    const staffConfidential = await upload(staffId, adminId, "Confidential synthetic staff file", false);
+    const managerVisible = await upload(managerId, managerId, "Manager own synthetic file", true);
+    assert.ok("id" in staffVisible && "id" in staffConfidential && "id" in managerVisible);
+
+    const unauthenticated = await request({}, `/api/documents/${staffVisible.id}`);
+    assert.equal(unauthenticated.status, 401);
+    const staffOwn = await request(staffJar, `/api/documents/${staffVisible.id}`);
+    assert.equal(staffOwn.status, 200);
+    assert.equal(staffOwn.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(staffOwn.headers.get("cache-control"), "private, no-store");
+    assert.match(staffOwn.headers.get("content-disposition") ?? "", /^attachment;/);
+    assert.equal((await request(staffJar, `/api/documents/${staffConfidential.id}`)).status, 404);
+    assert.equal((await request(managerJar, `/api/documents/${staffVisible.id}`)).status, 404);
+    assert.equal((await request(managerJar, `/api/documents/${staffConfidential.id}`)).status, 404);
+    assert.equal((await request(managerJar, `/api/documents/${managerVisible.id}`)).status, 200);
+    assert.equal((await request(adminJar, `/api/documents/${staffConfidential.id}`)).status, 200);
+    assert.equal((await request(adminJar, "/api/documents/0")).status, 404);
+    assert.equal((await request(adminJar, "/api/documents/9007199254740992")).status, 404);
+
+    const managerDirectory = await request(managerJar, "/admin/documents");
+    assert.equal(managerDirectory.status, 200);
+    const managerHtml = await managerDirectory.text();
+    assert.ok(managerHtml.includes("Manager own synthetic file"));
+    assert.ok(!managerHtml.includes("Visible synthetic staff file"));
+    assert.ok(!managerHtml.includes("Confidential synthetic staff file"));
+    const adminDirectory = await request(adminJar, "/admin/documents");
+    assert.equal(adminDirectory.status, 200);
+    assert.ok((await adminDirectory.text()).includes("Confidential synthetic staff file"));
+
+    const deniedDetail = await request(managerJar, `/admin/staff/${staffId}/documents`);
+    assert.ok([404, 307, 303].includes(deniedDetail.status));
+    assert.ok(!(await deniedDetail.text()).includes("Confidential synthetic staff file"));
+  });
+
+  it("rejects direct Manager upload attempts against another employee", async () => {
+    const managerJar = await actualLogin(accounts.manager.email);
+    const managerId = connection.prepare("SELECT id FROM users WHERE employee_number = ?").get(accounts.manager.employee)?.id as number;
+    const targetId = connection.prepare("SELECT id FROM users WHERE employee_number = ?").get(accounts.staff.employee)?.id as number;
+    const page = await request(managerJar, `/admin/staff/${managerId}/documents`);
+    assert.equal(page.status, 200);
+    const form = actionForm(await page.text(), 'name="file"');
+    form.set("userId", String(targetId));
+    form.set("category", "OTHER");
+    form.set("title", "Forged manager target document");
+    form.set("file", new File(["%PDF-1.7\nSynthetic\n%%EOF"], "forged.pdf", { type: "application/pdf" }));
+    const before = connection.prepare("SELECT COUNT(*) AS n FROM documents WHERE user_id = ?").get(targetId)?.n;
+    const response = await request(managerJar, `/admin/staff/${managerId}/documents`, { method: "POST", body: form });
+    assert.equal(response.status, 200);
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM documents WHERE user_id = ?").get(targetId)?.n, before);
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM documents WHERE title = 'Forged manager target document'").get()?.n, 0);
+  });
+
+  it("keeps leave and take-on submissions truthful when attachment persistence fails", async () => {
+    const leaveTypeId = Number(connection.prepare(
+      `INSERT INTO leave_types (code, name, requires_document, is_paid, allow_negative)
+       VALUES (?, 'Synthetic evidence-required leave', 1, 0, 1)`,
+    ).run(`HTTP-DOC-${crypto.randomBytes(5).toString("hex")}`).lastInsertRowid);
+    const staffId = addAttendanceTarget("RBAC-DOCUMENT-WORKFLOW-FAILURE");
+    const staffJar = addSyntheticSession(staffId);
+
+    const leavePage = await request(staffJar, "/staff/leave/new");
+    assert.equal(leavePage.status, 200);
+    const leaveForm = actionForm(await leavePage.text(), 'name="attachments"');
+    leaveForm.set("leaveTypeId", String(leaveTypeId));
+    leaveForm.set("startDate", "2099-05-04");
+    leaveForm.set("endDate", "2099-05-04");
+    leaveForm.set("reason", "Synthetic required evidence test");
+    leaveForm.set("declaration", "on");
+    leaveForm.set("attachments", new File(["not an accepted file"], "evidence.txt", { type: "text/plain" }));
+    const leaveResponse = await request(staffJar, "/staff/leave/new", { method: "POST", body: leaveForm });
+    assert.equal(leaveResponse.status, 200);
+    const leaveBody = await leaveResponse.text();
+    assert.ok(leaveBody.includes("Your leave request was not submitted because the required supporting document could not be saved."), leaveBody);
+    const leave = connection.prepare(
+      `SELECT id, status FROM leave_requests WHERE user_id = ? AND reason = 'Synthetic required evidence test'`,
+    ).get(staffId) as { id: number; status: string } | undefined;
+    assert.equal(leave?.status, "CANCELLED");
+    assert.ok(leave);
+    const adminId = connection.prepare("SELECT id FROM users WHERE employee_number = ?").get(accounts.admin.employee)?.id as number;
+    const managerJar = await actualLogin(accounts.manager.email);
+    const adminJar = await actualLogin(accounts.admin.email);
+    const leaveDocument = await saveDocument({
+      userId: staffId,
+      uploadedBy: adminId,
+      category: "SICK_NOTE",
+      title: "Hidden synthetic leave evidence",
+      file: new File(["%PDF-1.7\nSynthetic\n%%EOF"], "private-leave.pdf", { type: "application/pdf" }),
+      leaveRequestId: leave.id,
+      staffVisible: false,
+    });
+    assert.ok("id" in leaveDocument);
+    const managerLeaveDetail = await request(managerJar, `/admin/leave/${leave.id}`);
+    assert.equal(managerLeaveDetail.status, 200);
+    assert.ok(!(await managerLeaveDetail.text()).includes("Hidden synthetic leave evidence"));
+    const adminLeaveDetail = await request(adminJar, `/admin/leave/${leave.id}`);
+    assert.equal(adminLeaveDetail.status, 200);
+    assert.ok((await adminLeaveDetail.text()).includes("private-leave.pdf"));
+
+    const { createLoanRequest } = await import("../src/lib/loans");
+    const loanId = createLoanRequest({ userId: staffId, kind: "LOAN", amount: 100, months: 1, reason: "Synthetic document access test" });
+    const loanDocument = await saveDocument({
+      userId: staffId,
+      uploadedBy: adminId,
+      category: "OTHER",
+      title: "Hidden synthetic loan evidence",
+      file: new File(["%PDF-1.7\nSynthetic\n%%EOF"], "private-loan.pdf", { type: "application/pdf" }),
+      loanId,
+      staffVisible: false,
+    });
+    assert.ok("id" in loanDocument);
+    const managerLoanDetail = await request(managerJar, `/admin/loans/${loanId}`);
+    assert.equal(managerLoanDetail.status, 200);
+    assert.ok(!(await managerLoanDetail.text()).includes("Hidden synthetic loan evidence"));
+    const adminLoanDetail = await request(adminJar, `/admin/loans/${loanId}`);
+    assert.equal(adminLoanDetail.status, 200);
+    assert.ok((await adminLoanDetail.text()).includes("private-loan.pdf"));
+
+    const takeOnPage = await request(staffJar, "/staff/take-on");
+    assert.equal(takeOnPage.status, 200);
+    const takeOnForm = actionForm(await takeOnPage.text(), 'name="id_copy"');
+    takeOnForm.set("intent", "draft");
+    takeOnForm.set("id_copy", new File(["not an accepted file"], "identity.txt", { type: "text/plain" }));
+    const takeOnResponse = await request(staffJar, "/staff/take-on", { method: "POST", body: takeOnForm });
+    assert.equal(takeOnResponse.status, 200);
+    const takeOnBody = await takeOnResponse.text();
+    assert.ok(takeOnBody.includes("Your take-on information was saved, but these attachments could not be confirmed"), takeOnBody);
+    assert.equal(connection.prepare("SELECT status FROM employee_details WHERE user_id = ?").get(staffId)?.status, "DRAFT");
+    assert.equal(connection.prepare("SELECT COUNT(*) AS n FROM documents WHERE user_id = ? AND original_name = 'identity.txt'").get(staffId)?.n, 0);
   });
 });
 

@@ -67,9 +67,12 @@ export async function submitLeaveRequest(_prev: LeaveFormState, formData: FormDa
 
   const requestId = createLeaveRequest(input);
 
+  let savedCount = 0;
+  let attachmentFailed = false;
   for (const file of files) {
     const category = type?.code === "SICK" ? "SICK_NOTE" : "LEAVE_FORM";
-    const saved = await saveDocument({
+    try {
+      const saved = await saveDocument({
       userId: user.id,
       category,
       title: `${type?.name ?? "Leave"} — ${file.name}`,
@@ -78,13 +81,25 @@ export async function submitLeaveRequest(_prev: LeaveFormState, formData: FormDa
       uploadedBy: user.id,
       requiresAcknowledgement: false,
       notes: `Attached to leave request for ${input.startDate} to ${input.endDate}`,
-    });
-    if ("error" in saved) return { errors: [saved.error], values };
+      });
+      if ("error" in saved) attachmentFailed = true;
+      else savedCount += 1;
+    } catch {
+      attachmentFailed = true;
+    }
+  }
+
+  if (needsDocument && savedCount === 0) {
+    cancelLeaveRequest(requestId, user.id, "staff");
+    return {
+      errors: ["Your leave request was not submitted because the required supporting document could not be saved. Please check the file and try again."],
+      values,
+    };
   }
 
   revalidatePath("/staff/leave");
   revalidatePath("/admin/leave");
-  redirect(`/staff/leave/${requestId}?submitted=1`);
+  redirect(`/staff/leave/${requestId}?submitted=1${attachmentFailed ? "&attachmentWarning=1" : ""}`);
 }
 
 export async function withdrawLeaveRequest(formData: FormData) {
@@ -139,7 +154,9 @@ export async function attachToLeaveRequest(_prev: { error?: string; ok?: boolean
   if (!(file instanceof File) || file.size === 0) return { error: "Choose a file to upload." };
 
   const type = leaveType(request.leave_type_id);
-  const saved = await saveDocument({
+  let saved: Awaited<ReturnType<typeof saveDocument>>;
+  try {
+    saved = await saveDocument({
     userId: user.id,
     category: type?.code === "SICK" ? "SICK_NOTE" : "LEAVE_FORM",
     title: `${request.reference} — ${file.name}`,
@@ -147,7 +164,11 @@ export async function attachToLeaveRequest(_prev: { error?: string; ok?: boolean
     leaveRequestId: id,
     uploadedBy: user.id,
     requiresAcknowledgement: false,
-  });
+    });
+  } catch (error) {
+    console.error("Leave attachment upload did not complete cleanly", error);
+    return { error: "The attachment could not be confirmed. Contact an administrator before retrying." };
+  }
 
   if ("error" in saved) return { error: saved.error };
 

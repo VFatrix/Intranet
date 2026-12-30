@@ -30,14 +30,20 @@ export async function uploadOwnDocument(_prev: { error?: string; ok?: boolean },
   if (!allowed.includes(category)) return { error: "You cannot file that kind of document yourself." };
   if (!(file instanceof File) || file.size === 0) return { error: "Choose a file to upload." };
 
-  const saved = await saveDocument({
-    userId: user.id,
-    category,
-    title: String(formData.get("title") ?? "") || file.name,
-    file,
-    uploadedBy: user.id,
-    requiresAcknowledgement: false,
-  });
+  let saved: Awaited<ReturnType<typeof saveDocument>>;
+  try {
+    saved = await saveDocument({
+      userId: user.id,
+      category,
+      title: String(formData.get("title") ?? "") || file.name,
+      file,
+      uploadedBy: user.id,
+      requiresAcknowledgement: false,
+    });
+  } catch (error) {
+    console.error("Staff document upload did not complete cleanly", error);
+    return { error: "The upload could not be confirmed. Please contact an administrator before retrying." };
+  }
 
   if ("error" in saved) return { error: saved.error };
 

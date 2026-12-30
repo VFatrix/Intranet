@@ -11,7 +11,7 @@ export const metadata = { title: "My documents · Avemel" };
 
 export default async function StaffDocumentsPage() {
   const user = await requireUser();
-  const all = documentsFor(user.id, { staffView: true });
+  const all = documentsFor(user.id, user);
   const toSign = pendingAcknowledgements(user.id);
 
   const payslips = all.filter((d) => d.category === "PAYSLIP");

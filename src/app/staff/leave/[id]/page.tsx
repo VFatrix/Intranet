@@ -16,17 +16,17 @@ export default async function LeaveDetailPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ submitted?: string }>;
+  searchParams: Promise<{ submitted?: string; attachmentWarning?: string }>;
 }) {
   const user = await requireUser();
   const { id } = await params;
-  const { submitted } = await searchParams;
+  const { submitted, attachmentWarning } = await searchParams;
 
   const request = leaveRequestById(Number(id));
   if (!request || request.user_id !== user.id) notFound();
 
   const type = leaveType(request.leave_type_id);
-  const attachments = documentsForLeaveRequest(request.id);
+  const attachments = documentsForLeaveRequest(request.id, user);
   const canWithdraw = request.status === "PENDING" || (request.status === "APPROVED" && request.start_date > new Date().toISOString().slice(0, 10));
 
   return (
@@ -41,6 +41,10 @@ export default async function LeaveDetailPage({
         <Alert tone="success">
           Your application has been submitted. Your manager will see it straight away, and you will see the outcome here.
         </Alert>
+      ) : null}
+
+      {attachmentWarning ? (
+        <Alert tone="warn">Your leave request was submitted, but one or more supporting files could not be saved. Contact your manager to confirm the evidence before approval.</Alert>
       ) : null}
 
       {request.status === "APPROVED" ? (

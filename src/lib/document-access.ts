@@ -1,4 +1,5 @@
 import type { StaffDocument, User } from "./types";
+import { canViewConfidentialEmployeeData } from "./permissions";
 
 export type DocumentAccess = "unauthenticated" | "forbidden" | "allowed";
 
@@ -9,6 +10,6 @@ export function documentAccess(
 ): DocumentAccess {
   if (!viewer) return "unauthenticated";
   if (!document) return "forbidden";
-  if (viewer.role === "ADMIN" || viewer.role === "MANAGER") return "allowed";
+  if (canViewConfidentialEmployeeData(viewer.role)) return "allowed";
   return document.user_id === viewer.id && document.staff_visible === 1 ? "allowed" : "forbidden";
 }
